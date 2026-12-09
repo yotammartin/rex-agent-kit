@@ -104,7 +104,8 @@ bindings call them by absolute path either way). `rex-spawn`, `rex-watch`, `rex-
 | `rex-children [--json] [--direct]`, `rex-ref`, `rex-context` | List children as a tree; print a block's reference; print an agent's context size. |
 | `rex-child show\|open\|hide\|stop` | Show a child below the panel or in its own tab, hide it, stop it. |
 | `rex-workspaces ls\|add\|rm\|repos\|ensure\|watch` | Manage workspaces. |
-| `rex-history`, `rex-find-conversation`, `rex-md`, `rex-tab-groups`, `rex-panel` | Behind Agent History, the file viewer, tab groups (⌘G) and the panel. |
+| `rex-history`, `rex-find-conversation`, `rex-md`, `rex-panel` | Behind Agent History, the file viewer and the panel. |
+| `rex-tab-groups list\|get\|assign\|unassign\|apply` | Behind tab groups (⌘G). Other programs can use `apply <session> <window> <name> <color> <base>` to put a tab they opened in a group and set its label; the store is `~/.local/state/rex-agent-kit/tab-groups.json`, with each tab's join time as `at` (epoch ms). `--help` has the format. |
 
 Recipes for agents: [docs/agent-workflows.md](docs/agent-workflows.md).
 

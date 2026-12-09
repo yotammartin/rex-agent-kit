@@ -5,24 +5,33 @@ usage: rex-tab-groups list <session>
        rex-tab-groups get <window>
        rex-tab-groups assign <session> <window> <name> <color> <base> <auto>
        rex-tab-groups unassign <window>
+       rex-tab-groups apply <session> <window> <name> <color> <base>
 
-State: <state>/tab-groups.json
-  {"groups": {session: [{name, color}]}, "tabs": {window: {session, name, color, base, auto}}}
+State: <state>/tab-groups.json (<state> is $XDG_STATE_HOME/rex-agent-kit, else ~/.local/state/rex-agent-kit)
+  {"groups": {session: [{name, color}]}, "tabs": {window: {session, name, color, base, auto, at}}}
 `base` is the tab's title without the group prefix. `auto` is true when the tab had no label of its own (Rex showed
-the program's title), so removing the group clears the label and the program's title shows again.
+the program's title), so removing the group clears the label and the program's title shows again. `at` is when the
+tab joined the group, in milliseconds since the epoch; other programs can read the file to find the group a session's
+most recently grouped tab is in.
 
 list      the session's groups, newest last (JSON).
 get       the window's group record, or {} (JSON).
 assign    puts the window in the group (creating the group in the session if new) and prints the label to set.
 unassign  forgets the window's group and prints its record (JSON, {} when it had none).
+apply     for a program that opens tabs: assign the window with `base` as its own label (not automatic), then set the
+          label in Rex, which needs no running Rex config. Prints the label; exits 1, leaving the record, when Rex
+          can't rename the window.
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import kit_env
 import kit_settings
 
 STATE = os.path.join(kit_settings.state_dir(), "tab-groups.json")
@@ -60,9 +69,23 @@ def assign(state, session, window, name, color, base, auto):
         existing["color"] = color
     else:
         groups.append({"name": name, "color": color})
-    state["tabs"][window] = {"session": session, "name": name, "color": color, "base": base, "auto": auto}
+    state["tabs"][window] = {"session": session, "name": name, "color": color, "base": base, "auto": auto,
+                             "at": time.time_ns() // 1_000_000}
     save(state)
     return label_for(name, color, base)
+
+
+def set_label(session, window, label):
+    """Renames the window through Rex's CLI; returns an error message, or None when it worked."""
+    try:
+        rex = kit_env.rex_binary()
+        renamed = subprocess.run([rex, "--autostart=false", "window", "rename", "-s", session, window, label],
+                                 capture_output=True, text=True, timeout=10)
+    except (kit_env.MissingExecutable, OSError, subprocess.SubprocessError) as error:
+        return str(error)
+    if renamed.returncode:
+        return renamed.stderr.strip() or "rex window rename failed"
+    return None
 
 
 def main(argv):
@@ -75,13 +98,19 @@ def main(argv):
         print(json.dumps(state["groups"].get(args[0], []), ensure_ascii=False))
     elif command == "get" and len(args) == 1:
         print(json.dumps(state["tabs"].get(args[0], {}), ensure_ascii=False))
-    elif command == "assign" and len(args) == 6:
+    elif command in ("assign", "apply") and len(args) == (6 if command == "assign" else 5):
         session, window, name, color, base = args[:5]
         name = name.strip()
         if not name:
             print("give a group name", file=sys.stderr)
             return 2
-        print(assign(state, session, window, name, color, base, args[5] == "1"))
+        label = assign(state, session, window, name, color, base, command == "assign" and args[5] == "1")
+        if command == "apply":
+            failure = set_label(session, window, label)
+            if failure:
+                print(failure, file=sys.stderr)
+                return 1
+        print(label)
     elif command == "unassign" and len(args) == 1:
         record = state["tabs"].pop(args[0], {})
         if record:

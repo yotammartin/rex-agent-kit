@@ -332,6 +332,55 @@ class Workspaces(Kit):
         self.assertEqual(self.module.repos(), [str(self.folder)])
 
 
+class TabGroups(Kit):
+    def store(self):
+        return json.loads((self.state / "tab-groups.json").read_text())
+
+    def test_assign_records_when_the_tab_joined_and_prints_the_label(self):
+        result = self.run_tool("rex-tab-groups", "assign", "session:S", "window:1", "evals", "G", "build", "1")
+        self.assertEqual(result.stdout.strip(), "G evals · build")
+        record = self.store()["tabs"]["window:1"]
+        self.assertEqual({key: record[key] for key in ("session", "name", "color", "base", "auto")},
+                         {"session": "session:S", "name": "evals", "color": "G", "base": "build", "auto": True})
+        self.assertIsInstance(record["at"], int)
+        self.assertGreater(record["at"], 1_700_000_000_000)
+        self.assertEqual(json.loads(self.run_tool("rex-tab-groups", "list", "session:S").stdout),
+                         [{"name": "evals", "color": "G"}])
+
+    def test_apply_records_the_tab_as_its_own_label_and_renames_the_window_in_rex(self):
+        result = self.run_tool("rex-tab-groups", "apply", "session:S", "window:2", " evals ", "G", "demo")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "G evals · demo"))
+        self.assertEqual(self.calls(),
+                         [["--autostart=false", "window", "rename", "-s", "session:S", "window:2", "G evals · demo"]])
+        record = self.store()["tabs"]["window:2"]
+        self.assertEqual((record["name"], record["base"], record["auto"]), ("evals", "demo", False))
+        self.assertIsInstance(record["at"], int)
+
+    def test_apply_exits_1_with_rex_error_and_keeps_the_record_when_the_rename_fails(self):
+        self.executable("fake-rex", "#!/bin/sh\necho no such window >&2\nexit 3\n")
+        result = self.run_tool("rex-tab-groups", "apply", "session:S", "window:2", "evals", "G", "demo")
+        self.assertEqual((result.returncode, result.stdout, result.stderr.strip()), (1, "", "no such window"))
+        self.assertIn("window:2", self.store()["tabs"])
+
+    def test_apply_without_rex_reports_it_and_exits_1(self):
+        result = self.run_tool("rex-tab-groups", "apply", "session:S", "window:2", "evals", "G", "demo",
+                               env={"REX_CLI": str(self.root / "missing")})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("REX_CLI", result.stderr)
+
+    def test_apply_needs_a_group_name_and_all_five_arguments(self):
+        blank = self.run_tool("rex-tab-groups", "apply", "session:S", "window:2", "  ", "G", "demo")
+        self.assertEqual((blank.returncode, blank.stderr.strip()), (2, "give a group name"))
+        self.assertEqual(self.run_tool("rex-tab-groups", "apply", "session:S", "window:2", "evals", "G").returncode, 2)
+        self.assertEqual(self.calls(), [])
+
+    def test_unassign_forgets_the_window(self):
+        self.run_tool("rex-tab-groups", "apply", "session:S", "window:2", "evals", "G", "demo")
+        removed = json.loads(self.run_tool("rex-tab-groups", "unassign", "window:2").stdout)
+        self.assertEqual(removed["name"], "evals")
+        self.assertEqual(self.store()["tabs"], {})
+
+
 class Viewer(Kit):
     def test_markdown_opens_in_less_without_glow(self):
         self.executable("less", FAKE_AGENT)
