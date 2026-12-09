@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""usage: rex-child show <child> [<panel parent>]   show a child in its parent's tab, below the sub-agents panel
+       rex-child open <child>      show a child agent as its own tab and switch the app to it
+       rex-child hide <block>      put a shown child (tab or below the panel) back in the background (exit 1: not one)
+       rex-child stop <child>      stop a child agent for good (closes its block; no undo)
+       rex-child stop-tree <block> stop every sub-agent below a block, at any depth (the block may be closed)
+       rex-child check-orphans     ask, once per closed parent, whether to stop the sub-agents it left running
+       rex-child guard <window> [--ambiguous] [closed block...]   the workspace keeper's tab-close guard
+       rex-child guard-slot <session> [--ambiguous] [closed block...]   its guard for the pane below a panel
+       rex-child rescue <session> [--ambiguous]   the workspace keeper's guard for a session closed with sub-agents
+       rex-child main <block>      print the main agent a block belongs to (exit 1: none)
+       rex-child panel <parent>    open the sub-agents panel on the right of the parent's pane, if it isn't there
+
+rex-spawn starts each child agent as a detached block: it runs, but sits in no tab. `show` places it in the parent's
+tab as a pane below the sub-agents panel, in the panel's column (the "slot"): the panel keeps the top SLOT_RATIO of
+the column. A child already in the slot goes back to the background first (it keeps running). The slot belongs to the
+panel's parent (<panel parent>, default the nearest ancestor shown in a tab with a panel), so a grandchild listed in
+the panel is shown there too; a child shown in the slot gets no panel of its own (the panel above already lists its
+children). Focus stays where it was. `open` moves it into a new tab
+labelled with its name, in the parent's session, and selects that tab in the app. `hide` detaches it again: the tab
+closes and the agent keeps running (⌘W on a child's tab does this). <child> is a block ID, a label, or a
+reference ("fixer [3c62d1]").
+
+`guard-slot` runs from the keeper when the view of a session with a shown slot changes. When the slot's child was
+closed by the app (its pane's ×, ⌘⇧W), it undoes the close and hides the child, like `guard`. A child moved out to a
+tab of its own is recorded as shown in that tab; a child left alone after its parent's pane closed is hidden.
+
+`guard` runs from the workspace keeper (`rex-workspaces watch`) each time a tab closes. When the tab held a child and
+the app closed it (its × button, ⌘⇧W), the app's close is undoable for about a minute: the guard undoes it through the
+app (`session.undo_close`), hides the child again, and asks in the app whether to stop it. The closed blocks the
+keeper saw end at the same moment are passed in: a child whose program exited by itself is left closed.
+
+`rescue` runs from the keeper when the app closes a session in which sub-agents run detached (its last tab closed, or
+Close Session). The app holds a closed session for about a minute: the rescue undoes the close through the app, opens
+a shell tab in the session (the workspace's folder, else a child's), hides any child that was shown in a tab and
+closes the other tabs, whose agents end as the person asked. The session stays, the sub-agents keep running, and
+`check-orphans` asks whether to stop the ones whose parent closed. Same undo conditions as `guard`.
+
+`main` resolves a block to the agent whose children the panel and ⌘⇧A list: the block itself when it has recorded
+children, its parent when it is a child, or the parent of the panel it is.
+
+Children nest: a child that spawned its own gets a panel of its own in its tab when opened (closed again when it is
+hidden), and hiding a child goes back to the nearest ancestor shown in a tab.
+
+The panel (bin/rex-panel) is a narrow pane at the right of the parent's pane listing its children with live status.
+Records: <state>/children.json (each parent's entry also keeps its "panel" block, and "slot" and
+"slot_window": the child shown below the panel and the tab it is in).
+"""
+import json, os, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import kit_env, kit_settings
+from rex_agents import (CHILD_TAB_PREFIX, CHILDREN, Gone, adopt_tab_name, live_blocks, live_descendants, read_children,
+                        recorded_parent, resolve_block, rex, rex_command, state_lock, write_json)
+
+LIB = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
+PANEL_LABEL = "sub-agents"
+SLOT_RATIO = 0.35  # the panel's share of its column while a child is shown below it
+
+
+def find_child(block):
+    """(parent, child record) for a recorded child block, else (None, None)."""
+    for parent, entry in read_children().items():
+        for child in entry.get("children", []):
+            if child.get("block") == block:
+                return parent, child
+    return None, None
+
+
+def main_agent(block):
+    data = read_children()
+    if data.get(block, {}).get("children"):
+        return block
+    for parent, entry in data.items():
+        if entry.get("panel") == block or any(c.get("block") == block for c in entry.get("children", [])):
+            return parent
+    return None
+
+
+def set_shown_window(block, window):
+    """Remember the tab a child is shown in, so the close guard knows a closing tab held it. None (hidden, stopped)
+    also forgets it as a panel's slot."""
+    with state_lock(CHILDREN):
+        data = read_children()
+        changed = False
+        for entry in data.values():
+            for child in entry.get("children", []):
+                if child.get("block") == block and child.get("tab") != window:
+                    child["tab"] = window
+                    changed = True
+            if window is None and entry.get("slot") == block:
+                entry.pop("slot", None)
+                entry.pop("slot_window", None)
+                changed = True
+        if changed:
+            write_json(CHILDREN, data)
+
+
+def set_slot(owner, block, window):
+    """Record `block` as the child shown below `owner`'s panel, in `window` (no other panel's slot keeps it)."""
+    with state_lock(CHILDREN):
+        data = read_children()
+        for parent, entry in data.items():
+            if parent != owner and entry.get("slot") == block:
+                entry.pop("slot", None)
+                entry.pop("slot_window", None)
+            for child in entry.get("children", []):
+                if child.get("block") == block:
+                    child["tab"] = None
+        if owner in data:
+            data[owner].update(slot=block, slot_window=window)
+        write_json(CHILDREN, data)
+
+
+def slot_owner(block, data=None):
+    """The agent whose panel has `block` shown below it, else None."""
+    data = read_children() if data is None else data
+    return next((parent for parent, entry in data.items() if entry.get("slot") == block), None)
+
+
+def panel_owner(block, data):
+    """The nearest ancestor of `block` that is shown in a tab with its panel, else None."""
+    parent, seen = recorded_parent(block, data), {block}
+    while parent and parent not in seen:
+        seen.add(parent)
+        try:
+            if inspect(parent)["block"].get("window_id") and data.get(parent, {}).get("panel"):
+                return parent
+        except Gone:
+            pass
+        parent = recorded_parent(parent, data)
+    return None
+
+
+def detach(session, block):
+    rex("api", "call", "-s", session, "session.detach_block", json.dumps({"session_id": session, "block_id": block}))
+
+
+def show_child(target, owner=None):
+    """Show a child below its parent's panel, in the panel's column; the child shown there before goes back to the
+    background. Without a parent shown in a tab, it opens as its own tab instead. One server call when the panel is
+    there (lib/show_in_slot.lua), so it is quick."""
+    block = resolve_block(target)
+    data = read_children()
+    owner = resolve_block(owner) if owner else panel_owner(block, data)
+    entry = data.get(owner) if owner else None
+    if not entry or not entry.get("session"):
+        return open_child(block)
+    own_panel = data.get(block, {}).get("panel")
+    if own_panel:  # its own panel (shown as its own tab, or opened beside the slot): the panel above lists its children
+        try:
+            rex("block", "close", own_panel)
+        except Gone:
+            pass
+    for attempt in range(2):
+        panel = entry.get("panel") if attempt == 0 else ensure_panel(owner)
+        if not panel:
+            break
+        with state_lock(CHILDREN + ".slot-guard"):  # guard-slot doesn't read the half-done move
+            current = read_children().get(owner, {}).get("slot") or ""
+            result = json.loads(rex("do", "-s", entry["session"], os.path.join(LIB, "show_in_slot.lua"), "--json",
+                                    f"s={entry['session']}", f"block={block}", f"owner={owner}", f"panel={panel}",
+                                    f"current={current}", f"ratio={SLOT_RATIO}") or "{}")
+            if result.get("status") in ("shown", "already"):
+                set_slot(owner, block, result["window"])
+                if result.get("settle"):
+                    subprocess.Popen(rex_command("do", "-s", entry["session"], os.path.join(LIB, "show_in_slot.lua"),
+                                                 f"s={entry['session']}", f"block={block}", f"panel={panel}",
+                                                 f"ratio={SLOT_RATIO}", "settle=1"),
+                                     start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+                print(json.dumps({"session_id": entry["session"], "window_id": result["window"], "block_id": block,
+                                  "slot": owner}))
+                return
+    return open_child(block)  # the parent is in no tab
+
+
+def inspect(block):
+    return json.loads(rex("block", "inspect", "--json", "--", block))
+
+
+def select(session, window):
+    """Switch the app to the tab (needs the app's Remote Control). Without an app the tab still opens."""
+    try:
+        rex("do", "session.select", f"session_id={session}", f"window_id={window}")
+    except RuntimeError as error:
+        print(f"rex-child: could not switch the app to the tab: {error}", file=sys.stderr)
+
+
+def open_child(target):
+    block = resolve_block(target)
+    _, child = find_child(block)
+    info = inspect(block)
+    session, window = info["session_id"], info["block"].get("window_id")
+    name = (child or {}).get("name") or info["block"].get("label") or "agent"
+    if window and slot_owner(block):  # shown below a panel: out of there into a tab of its own
+        set_shown_window(block, None)
+        window = None
+    if not window:
+        # No API puts a block straight into a new window: open one with a placeholder, move the child in beside it,
+        # then close the placeholder.
+        created = json.loads(rex("window", "new", CHILD_TAB_PREFIX + name, "-s", session, "--focus=false", "--json",
+                                 "--", "/bin/sleep", "30"))
+        window, placeholder = created["window_id"], created["block_ids"][0]
+        try:
+            rex("api", "call", "-s", session, "session.move_block",
+                json.dumps({"block_id": block, "anchor_block_id": placeholder}))
+        finally:
+            rex("block", "close", placeholder)
+        set_shown_window(block, window)  # only a tab of its own: closing a split-pane child's tab isn't guarded
+    if read_children().get(block, {}).get("children"):
+        ensure_panel(block)  # a child with children of its own shows them beside it
+    select(session, window)
+    print(json.dumps({"session_id": session, "window_id": window, "block_id": block}))
+
+
+def hide_child(target):
+    block = resolve_block(target)
+    parent, child = find_child(block)
+    if child is None:
+        sys.exit(1)
+    info = inspect(block)
+    window = info["block"].get("window_id")
+    if not window:
+        return
+    owner = slot_owner(block)
+    if owner:  # below a panel: out of the slot; the panel takes the whole column again
+        focused = window_focus(info["session_id"], window) == block
+        set_shown_window(block, None)
+        detach(info["session_id"], block)
+        if focused:  # the tab is named after its focused pane: the parent, not the panel
+            try:
+                rex("focus", "-s", info["session_id"], owner)
+            except Gone:
+                pass
+        return
+    adopt_tab_name(block, window)  # its own tab only: a slot's window is its parent's
+    set_shown_window(block, None)  # first, so the close guard ignores this tab's closing
+    panel = read_children().get(block, {}).get("panel")
+    if panel:  # its own sub-agents panel goes; opening it again makes a new one
+        try:
+            rex("block", "close", panel)
+        except Gone:
+            pass
+    rex("api", "call", "-s", info["session_id"], "session.detach_block", json.dumps({"block_id": block}))
+    show_nearest_ancestor(parent)
+
+
+def window_focus(session, window):
+    view = json.loads(rex("api", "call", "-s", session, "session.view", json.dumps({"session_id": session})))
+    return next((w.get("focused_block_id") for w in view.get("windows") or [] if w.get("window_id") == window), None)
+
+
+def show_nearest_ancestor(parent):
+    """Back to the parent's tab, or its parent's when it is hidden too, with that agent focused (not its panel,
+    which the tab would be named after)."""
+    seen = set()
+    while parent and parent not in seen:
+        seen.add(parent)
+        try:
+            info = inspect(parent)
+            if info["block"].get("window_id"):
+                rex("focus", "-s", info["session_id"], parent)
+                select(info["session_id"], info["block"]["window_id"])
+                return
+        except Gone:
+            pass
+        parent = find_child(parent)[0]
+
+
+def stop_child(target):
+    for _ in range(40):  # a child whose tab the close guard is bringing back is gone for a moment
+        try:
+            block = resolve_block(target)
+            break
+        except Gone:
+            time.sleep(0.1)
+    else:
+        block = resolve_block(target)
+    set_shown_window(block, None)
+    rex("block", "close", block)  # from the CLI a close is never held for undo: the agent ends now
+
+
+def app_clients():
+    clients = json.loads(rex("client", "ls", "--json")).get("clients") or []
+    return [c["client_id"] for c in clients
+            if (c.get("info") or {}).get("kind") == "app" and c.get("connection_state", "connected") == "connected"]
+
+
+def log(message):
+    with open(os.path.join(os.path.dirname(CHILDREN), "guard.log"), "a") as f:
+        f.write(f"{time.strftime('%H:%M:%S')}.{int(time.time() * 1000) % 1000:03d} {message}\n")
+
+
+def placed_blocks():
+    """The IDs of every block shown in a window, in every session (one call: `block ls --json` takes one session)."""
+    lines = rex("block", "ls", "-A", "--short=false").splitlines()
+    if not lines:
+        return set()
+    header = lines[0]  # an aligned table whose labels may hold spaces: read columns by their offsets
+    id_at, placement_at = header.index(" ID ") + 1, header.index(" PLACEMENT ") + 1
+    return {line[id_at:].split()[0] for line in lines[1:]
+            if len(line) > placement_at and line[placement_at:].split()[:1] == ["placed"]}
+
+
+def undo_app_close(app, block):
+    """Undo the app's newest close and say whether it brought `block` back. Whatever else it brought back (it has
+    focus then) is closed again at once, so nothing else changes."""
+    before = placed_blocks()
+    rex("-C", app, "do", "session.undo_close")
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        reopened = placed_blocks() - before
+        if reopened:
+            break
+        time.sleep(0.05)
+    else:
+        log("undo reopened nothing")
+        return False
+    if block not in reopened:
+        log(f"undo reopened {sorted(reopened)} instead; closing it again")
+        rex("-C", app, "do", "client.close")
+        return False
+    log("reopened")
+    return True
+
+
+def ask_stop(app, block, name):
+    """Ask at once whether to stop it; the agent is back in the background before anyone can answer."""
+    subprocess.Popen(rex_command("-C", app, "do", "kit_confirm_stop_subagent", f"block={block}", f"name={name}"),
+                     start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+
+
+def guard(window, closed, ambiguous=False):
+    """Undo the app's close of a child's tab, then hide the child and ask whether to stop it. When the tab was a
+    parent's with a child shown below its panel, the child is hidden and the tab closed again: its parent ends, as
+    the person asked, and the child keeps running.
+
+    The app's undo reopens its newest close in any session, so it only runs when that is provably this tab: the
+    child's block is held (gone from view, with no block_closed: a program that exits is freed at once), exactly one
+    app is connected, and no other tab closed in the same moment. Anything else leaves the close as it is."""
+    data = read_children()
+    shown = [(parent, child, None) for parent, entry in data.items() for child in entry.get("children", [])
+             if child.get("tab") == window]
+    shown += [(owner, {"block": entry["slot"]}, owner) for owner, entry in data.items()
+              if entry.get("slot") and entry.get("slot_window") == window]
+    if not shown:
+        return
+    parent, child, owner = shown[0]
+    block = child["block"]
+    log(f"guard {window} child {block} closed={sorted(closed)} ambiguous={ambiguous} slot_of={owner}")
+    if block in closed:  # the program ended by itself: nothing is held to bring back
+        set_shown_window(block, None)
+        return
+    try:
+        if not inspect(block)["block"].get("window_id"):
+            set_shown_window(block, None)  # hidden or moved out: still running
+        return
+    except Gone:
+        pass  # closed by the app and held for undo
+    set_shown_window(block, None)
+    apps = app_clients()
+    if ambiguous or len(apps) != 1:
+        log(f"not undone: {len(apps)} apps, ambiguous={ambiguous}")
+        return
+    if owner is None:
+        ask_stop(apps[0], block, child.get("label") or child.get("name"))
+    if not undo_app_close(apps[0], block):
+        return
+    if owner is None:
+        hide_child(block)
+        log("hidden")
+        return
+    info = inspect(block)
+    detach(info["session_id"], block)
+    try:
+        reopened = inspect(owner)
+        rex("window", "close", "-s", reopened["session_id"], reopened["block"]["window_id"])
+    except (Gone, KeyError, TypeError):
+        pass
+    log("hidden; the parent's tab closed again")
+    check_orphans()
+
+
+def guard_slot(session, closed, ambiguous=False):
+    """Keep the record of each child shown below a panel in `session` true, and undo the app's close of its pane.
+
+    A held child (closed by the app: its pane's ×, ⌘⇧W) is brought back by the app's undo, hidden, and the person is
+    asked whether to stop it, under `guard`'s conditions. A child moved to a tab of its own is recorded as shown in
+    that tab; one whose parent's pane closed is hidden. A whole tab that closed is `guard`'s."""
+    try:
+        with state_lock(CHILDREN + ".slot-guard", blocking=False):
+            slots = [(owner, entry["slot"], entry.get("slot_window")) for owner, entry in read_children().items()
+                     if entry.get("slot") and entry.get("session") in (session, None)]
+            for owner, block, window in slots:
+                guard_one_slot(owner, block, window, closed, ambiguous)
+    except BlockingIOError:
+        pass  # another run is at it: the view changes it makes come here too
+
+
+def guard_one_slot(owner, block, window, closed, ambiguous):
+    if block in closed:
+        set_shown_window(block, None)
+        return
+    try:
+        info = inspect(block)
+    except Gone:
+        info = None
+    if info is not None:
+        shown_in = info["block"].get("window_id")
+        if not shown_in:
+            set_shown_window(block, None)
+        elif shown_in != window:  # moved to a tab of its own (Move Pane to New Tab)
+            set_shown_window(block, None)
+            set_shown_window(block, shown_in)
+            _, child = find_child(block)
+            name = (child or {}).get("label") or (child or {}).get("name") or info["block"].get("label")
+            if name:
+                rex("window", "rename", shown_in, CHILD_TAB_PREFIX + name)
+            log(f"slot child {block} moved to its own tab {shown_in}")
+        else:
+            try:
+                parent_left = inspect(owner)["block"].get("window_id") != window
+            except Gone:
+                parent_left = True
+            if parent_left:  # the parent's pane closed: the child goes back to the background, not into a tab
+                set_shown_window(block, None)
+                detach(info["session_id"], block)
+                log(f"slot child {block} hidden: its parent left the tab")
+        return
+    try:
+        rex("window", "inspect", window, "--json")
+    except Gone:
+        return  # the whole tab closed: `guard` handles it
+    log(f"guard-slot {window} child {block} closed={sorted(closed)} ambiguous={ambiguous}")
+    set_shown_window(block, None)
+    apps = app_clients()
+    if ambiguous or len(apps) != 1:
+        log(f"not undone: {len(apps)} apps, ambiguous={ambiguous}")
+        return
+    _, child = find_child(block)
+    ask_stop(apps[0], block, (child or {}).get("label") or (child or {}).get("name") or block)
+    if not undo_app_close(apps[0], block):
+        return
+    info = inspect(block)
+    detach(info["session_id"], block)
+    try:
+        rex("focus", "-s", info["session_id"], owner)
+    except Gone:
+        pass
+    log("hidden")
+
+
+def listed_sessions():
+    return {s["session_id"] for s in json.loads(rex("session", "ls", "--json")).get("sessions") or []}
+
+
+def rescue(session, ambiguous=False):
+    """Undo the app's close of a session that holds running sub-agents, then keep the session with a shell tab.
+
+    The app closes a session when its last tab closes, and holds it for about a minute (no window_closed, and no
+    block_closed for its blocks). Its undo reopens its newest close in any session, so it only runs under the guard's
+    conditions: one app connected and no other close in the same moment."""
+    log(f"rescue {session} ambiguous={ambiguous}")
+    apps = app_clients()
+    if ambiguous or len(apps) != 1:
+        log(f"not undone: {len(apps)} apps, ambiguous={ambiguous}")
+        return
+    if session in listed_sessions():
+        return
+    before = placed_blocks()
+    rex("-C", apps[0], "do", "session.undo_close")
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if session in listed_sessions():
+            break
+        if placed_blocks() - before and session not in listed_sessions():
+            log("undo reopened something else; closing it again")
+            rex("-C", apps[0], "do", "client.close")
+            return
+        time.sleep(0.05)
+    else:
+        log("undo reopened nothing")
+        return
+    log("session back")
+    keep_session(session)
+
+
+def session_folder(session, children):
+    found = subprocess.run([*kit_env.tool("rex-workspaces"), "folder", session], capture_output=True, text=True)
+    folders = [found.stdout.strip()] if found.returncode == 0 else []
+    folders += [child.get("cwd") for child in children]
+    return next((f for f in folders if f and os.path.isdir(f)), os.path.expanduser("~"))
+
+
+def keep_session(session):
+    """In a session brought back by `rescue`: a shell tab, the shown children hidden again, the other tabs closed."""
+    data, live = read_children(), live_blocks()
+    children = {c["block"]: c for entry in data.values() if entry.get("session") == session
+                for c in entry.get("children", []) if c.get("block") in live}
+    if not children:  # they ended while it was held: let the close stand
+        log("no sub-agent running in it; closing it again")
+        rex("api", "call", "session.destroy", json.dumps({"session_id": session}))
+        return
+    windows = json.loads(rex("window", "ls", "-s", session, "--json")).get("windows") or []
+    blocks = json.loads(rex("block", "ls", "-s", session, "--json")).get("blocks") or []
+    rex("window", "new", "-s", session, "-c", session_folder(session, children.values()), "--focus=false")
+    for block in blocks:
+        if block["block_id"] in children and block.get("window_id"):
+            set_shown_window(block["block_id"], None)
+            rex("api", "call", "-s", session, "session.detach_block", json.dumps({"block_id": block["block_id"]}))
+    for window in windows:
+        try:
+            rex("window", "close", "-s", session, window["window_id"])
+        except Gone:
+            pass
+    log(f"kept {session} with {len(children)} sub-agents")
+    check_orphans()
+
+
+def stop_tree(parent):
+    """Stop every live sub-agent below `parent`, deepest first."""
+    for block in live_descendants(parent, read_children(), live_blocks()):
+        set_shown_window(block, None)
+        try:
+            rex("block", "close", block)
+        except Gone:
+            pass
+
+
+def check_orphans():
+    """Ask once, for each recorded parent that has closed while sub-agents below it still run, whether to stop them.
+    A parent whose own parent closed too is covered by that one's question. No answer keeps them running; they are
+    then listed as Orphaned (`rex-children --orphans`, ⌘⇧A)."""
+    with state_lock(CHILDREN):
+        data, live = read_children(), live_blocks()
+        ask, changed = [], False
+        for parent, entry in data.items():
+            if parent in live:
+                if entry.pop("orphan_asked", None):
+                    changed = True  # it came back (an undone close): ask again next time it closes
+                continue
+            if entry.get("orphan_asked"):
+                continue
+            running = live_descendants(parent, data, live)
+            if not running:
+                continue
+            above = recorded_parent(parent, data)
+            if above and above not in live and live_descendants(above, data, live) and \
+                    not data.get(above, {}).get("orphan_asked"):
+                continue  # asked about with the parent above it
+            entry["orphan_asked"] = True
+            changed = True
+            ask.append((parent, entry.get("name") or "a closed agent", len(running)))
+        if changed:
+            write_json(CHILDREN, data)
+    apps = app_clients() if ask else []
+    for parent, name, count in ask:
+        log(f"orphans of {parent} ({name}): {count} running; asking={bool(apps)}")
+        if apps:
+            subprocess.Popen(rex_command("-C", apps[0], "do", "kit_confirm_stop_orphans",
+                                         f"parent={parent}", f"name={name}", f"count={count}"), start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def ensure_panel(parent):
+    """The parent's panel block, opened on the right of its pane if it isn't there; None when the parent is in no tab."""
+    with state_lock(CHILDREN):
+        data = read_children()
+        entry = data.get(parent)
+        if entry is None or slot_owner(parent, data):  # below another panel, which lists its children already
+            return None
+        if entry.get("panel"):
+            try:
+                if inspect(entry["panel"])["block"].get("window_id"):
+                    return entry["panel"]
+                rex("block", "close", entry["panel"])  # detached by someone: start a fresh one
+            except Gone:
+                pass
+        info = inspect(parent)
+        if not info["block"].get("window_id"):
+            return None
+        width = kit_settings.load()["panel"]["width"]
+        created = json.loads(rex("split", "-b", parent, "-s", info["session_id"], "--split", "right",
+                                 "--ratio", str(round(width * 100)), "--label=" + PANEL_LABEL, "--focus=false", "--json",
+                                 "--", *kit_env.tool("rex-panel"), parent))
+        entry["panel"] = created["block_ids"][0]
+        write_json(CHILDREN, data)
+    # `rex split --ratio` leaves the split at half and half: set the border explicitly.
+    rex("api", "call", "-s", info["session_id"], "session.resize_pane", json.dumps({
+        "session_id": info["session_id"], "direction": "horizontal", "before_block_id": parent,
+        "after_block_id": entry["panel"], "ratio": 1 - round(width * 100) / 100}))
+    return entry["panel"]
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["check-orphans"]:
+        return check_orphans()
+    if args[:1] == ["rescue"] and len(args) in (2, 3):
+        return rescue(args[1], ambiguous="--ambiguous" in args[2:])
+    if args[:1] == ["guard-slot"] and len(args) >= 2:
+        rest = [a for a in args[2:] if a != "--ambiguous"]
+        return guard_slot(args[1], set(rest), ambiguous="--ambiguous" in args)
+    if args[:1] == ["show"] and len(args) in (2, 3):
+        return show_child(args[1], args[2] if len(args) == 3 else None)
+    if args[:1] == ["guard"] and len(args) >= 2:
+        rest = [a for a in args[2:] if a != "--ambiguous"]
+        return guard(args[1], set(rest), ambiguous="--ambiguous" in args)
+    if not args or args[0] in ("-h", "--help") or len(args) != 2:
+        print(__doc__.strip())
+        sys.exit(0 if args and args[0] in ("-h", "--help") else 2)
+    command, target = args
+    if command == "open":
+        open_child(target)
+    elif command == "hide":
+        hide_child(target)
+    elif command == "stop":
+        stop_child(target)
+    elif command == "stop-tree":
+        stop_tree(target)
+    elif command == "main":
+        found = main_agent(resolve_block(target))
+        if not found:
+            sys.exit(1)
+        print(found)
+    elif command == "panel":
+        ensure_panel(resolve_block(target))
+    else:
+        sys.exit(__doc__.strip())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Gone as error:  # exit 2, not 1: 1 means "not a child" to ⌘W, which then closes for real
+        print(f"rex-child: no such block ({error})", file=sys.stderr)
+        sys.exit(2)
+    except (RuntimeError, OSError, ValueError) as error:
+        print(f"rex-child: {error}", file=sys.stderr)
+        sys.exit(2)

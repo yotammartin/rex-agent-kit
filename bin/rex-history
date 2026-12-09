@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""usage: rex-history [limit]
+
+Recent Claude, Codex and Gemini conversations as JSON, newest first, for the Agent History picker: [{"kind", "id",
+"title", "cwd", "updated" (epoch ms)}]. Reads the agents' own homes ($CLAUDE_CONFIG_DIR or ~/.claude, $CODEX_HOME or
+~/.codex, ~/.gemini) and the kit's launch records (Gemini conversations are listed only when rex-agent recorded
+their folder).
+"""
+import glob, json, os, re, sys
+from datetime import datetime
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from rex_agents import LAUNCHES
+
+
+def parse(line):
+    try:
+        return json.loads(line)
+    except ValueError:
+        return None
+
+
+def tail_lines(path, size=262144):
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - size))
+        return f.read().decode("utf-8", "replace").splitlines()
+
+
+def head_lines(path, size=65536):
+    with open(path, "rb") as f:
+        return f.read(size).decode("utf-8", "replace").splitlines()
+
+
+def claude_sessions(limit):
+    home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+    files = glob.glob(os.path.join(home, "projects/*/*.jsonl"))
+    files.sort(key=os.path.getmtime, reverse=True)
+    for path in files[:limit]:
+        title = custom = cwd = first_prompt = None
+        for line in tail_lines(path):
+            if '"custom-title"' in line or '"ai-title"' in line or '"cwd"' in line:
+                row = parse(line)
+                if not row:
+                    continue
+                custom = row.get("customTitle") or custom
+                title = row.get("aiTitle") or title
+                cwd = row.get("cwd") or cwd
+        if not (custom or title):
+            for line in head_lines(path):
+                row = parse(line)
+                if row and row.get("type") == "user" and isinstance(row.get("message", {}).get("content"), str):
+                    first_prompt = row["message"]["content"]
+                    cwd = cwd or row.get("cwd")
+                    break
+        name = custom or title or first_prompt
+        if not name or name.startswith("<"):
+            continue
+        yield {"kind": "claude", "id": os.path.basename(path)[:-6], "title": name.strip()[:120],
+               "cwd": cwd, "updated": int(os.path.getmtime(path) * 1000)}
+
+
+def codex_sessions(limit):
+    home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+    index = os.path.join(home, "session_index.jsonl")
+    if not os.path.exists(index):
+        return
+    latest = {}
+    with open(index, encoding="utf-8") as f:
+        for line in f:
+            row = parse(line)
+            if row and row.get("id") and row.get("thread_name"):
+                latest[row["id"]] = row
+    for row in sorted(latest.values(), key=lambda r: r.get("updated_at", ""), reverse=True)[:limit]:
+        cwd = None
+        found = glob.glob(os.path.join(home, f"sessions/*/*/*/rollout-*-{row['id']}.jsonl"))
+        if found:
+            with open(found[0], encoding="utf-8", errors="replace") as f:
+                cwd = ((parse(f.readline()) or {}).get("payload") or {}).get("cwd")
+        stamp = re.sub(r"(\.\d{6})\d*Z$", r"\1+00:00", row.get("updated_at", "")).replace("Z", "+00:00")
+        try:
+            millis = int(datetime.fromisoformat(stamp).timestamp() * 1000)
+        except ValueError:
+            millis = 0
+        yield {"kind": "codex", "id": row["id"], "title": row["thread_name"].strip()[:120], "cwd": cwd, "updated": millis}
+
+
+def gemini_sessions():
+    gemini = os.path.expanduser("~/.gemini/antigravity-cli")
+    try:
+        with open(os.path.join(gemini, "cache/conversation_metadata.json"), encoding="utf-8") as f:
+            summaries = json.load(f).get("conversations") or {}
+    except (OSError, ValueError):
+        summaries = {}
+    folders = {}
+    try:
+        with open(LAUNCHES, encoding="utf-8") as f:
+            for line in f:
+                row = parse(line)
+                if row and row.get("kind") == "gemini" and row.get("session"):
+                    folders[row["session"]] = row.get("cwd")
+    except OSError:
+        pass
+    for conversation, cwd in folders.items():
+        files = glob.glob(os.path.join(gemini, "conversations", conversation + ".db*"))
+        if not files or not cwd:
+            continue
+        summary = (summaries.get(conversation) or {}).get("summary") or {}
+        title = (summary.get("Title") or summary.get("Preview") or "Gemini conversation").strip().splitlines()[0]
+        yield {"kind": "gemini", "id": conversation, "title": title[:120], "cwd": cwd,
+               "updated": int(max(os.path.getmtime(f) for f in files) * 1000)}
+
+
+def main():
+    if sys.argv[1:] in (["--help"], ["-h"]):
+        print(__doc__.strip())
+        return
+    if len(sys.argv) > 2 or (len(sys.argv) == 2 and not sys.argv[1].isdecimal()):
+        sys.exit(__doc__.strip())
+    limit = int(sys.argv[1]) if len(sys.argv) == 2 else 80
+    sessions = [*claude_sessions(limit), *codex_sessions(limit), *gemini_sessions()]
+    sessions.sort(key=lambda s: s["updated"], reverse=True)
+    print(json.dumps(sessions[:limit], ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        sys.exit(f"rex-history: {error}")

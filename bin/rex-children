@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""usage: rex-children [--json] [--all] [--tab] [--direct] [block]
+       rex-children --orphans [--json]
+
+Lists the child agents rex-spawn started from a block (default: this terminal, $REX_BLOCK), one per line, as a tree:
+a child's own children (rex-spawn run inside it) follow it, indented with └. --direct lists only the block's own
+children (--tree, the default, is accepted too). --orphans lists sub-agents still running after their parent
+closed (and every agent above it), each tree under the parent it lost ("orphan_of" in --json).
+  <tab name>  <state> (<app>[, kind: msg])  <reference>
+The reference ("<title> [<short ID>]") is what Copy Reference (⌥⌘C) copies; rex-send, rex-wait and rex-children
+accept it, as well as a label or block ID.
+State is the child's live program status (working, done, blocked, idle...), or "closed" for a child whose block is
+gone; closed children are left out unless --all. --json prints a list of objects (name, label, title, reference,
+block, window, session, kind, cwd, started, state, app, kind_detail, msg, open, depth, parent) in tree order; the "My Sub-agents" action (⌘⇧A, kit_my_subagents) reads it.
+--tab lists the children of the block's main agent instead: the block itself, its parent when it is a child, or
+the parent of the sub-agents panel it is. The panel and ⌘⇧A use it. "shown" says whether the child is open as a tab;
+"slot" is the agent below whose panel it is shown, else null.
+The parent -> child records are in <state>/children.json.
+"""
+import json, os, sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from agent_details import details
+from rex_agents import (Gone, adopt_tab_name, agent_status, block_snapshot, clean_title, live_blocks, orphan_roots,
+                        read_children, resolve_block, short_id)
+
+
+def recorded(parent):
+    entry = read_children().get(parent) or {}
+    return [(child, entry.get("session")) for child in entry.get("children", [])]
+
+
+def main_agent(block):
+    """The agent whose children the panel and ⌘⇧A list: the block itself, its parent, or the panel's parent."""
+    data = read_children()
+    if data.get(block, {}).get("children"):
+        return block
+    for parent, entry in data.items():
+        if entry.get("panel") == block or any(c.get("block") == block for c in entry.get("children", [])):
+            return parent
+    return None
+
+
+def descendants(parent, data=None):
+    """Every recorded block below `parent`, at any depth."""
+    data = read_children() if data is None else data
+    found, todo = set(), [parent]
+    while todo:
+        for child in (data.get(todo.pop()) or {}).get("children", []):
+            if child.get("block") and child["block"] not in found:
+                found.add(child["block"])
+                todo.append(child["block"])
+    return found
+
+
+def children(records, include_closed, with_details=False, snapshot=None):
+    """`snapshot` (rex_agents.block_snapshot) holds the blocks' live state; fetched for `records` when not given."""
+    if snapshot is None:
+        snapshot = block_snapshot(child["block"] for child, _ in records)
+    slots = {entry.get("slot"): parent for parent, entry in read_children().items() if entry.get("slot")}
+    listed = []
+    for child, session in records:
+        row = dict(child, session=session, open=True)
+        found = snapshot.get(child["block"])
+        if found is None:
+            row.update(open=False, state="closed")
+        elif found.get("status_failed"):
+            row.update(state="unknown")
+        else:
+            status = agent_status(child["block"], screen=False, records=found.get("records") or [])  # Codex's hook review shows as blocked
+            row.update(state=status.get("state") or "no status", app=status.get("app"), updated_at=status.get("updated_at"),
+                       kind_detail=status.get("kind"), msg=status.get("msg"))
+            window = found.get("window")
+            slot = slots.get(child["block"]) if window else None
+            row.update(session=found["session"], window=window, shown=bool(window) and not slot, slot=slot,
+                       title=clean_title(found.get("title")))
+            if row["shown"]:  # its own tab, which the person may have renamed in the sidebar
+                try:
+                    name = adopt_tab_name(child["block"], row["window"])
+                except (RuntimeError, ValueError):
+                    name = None
+                if name:
+                    row.update(name=name, label=name)
+            if with_details:
+                row.update(details(child))
+        row["reference"] = f"{row['label']} [{short_id(child['block'])}]"
+        if row["open"] or include_closed:
+            listed.append(row)
+    return listed
+
+
+def tree(parent, include_closed, with_details=False, depth=0, seen=None, snapshot=None):
+    """The children of `parent` and, below each, its own children (grandchildren...), depth first. Each row has
+    "depth" (0 for a direct child) and "parent". A closed child stays in when it still has open children below it.
+    One block_snapshot covers the whole tree."""
+    seen = seen if seen is not None else {parent}
+    if snapshot is None:
+        snapshot = block_snapshot(descendants(parent))
+    listed = []
+    for row in children(recorded(parent), True, with_details, snapshot=snapshot):
+        if row["block"] in seen:
+            continue
+        seen.add(row["block"])
+        below = tree(row["block"], include_closed, with_details, depth + 1, seen, snapshot)
+        if row["open"] or include_closed or below:
+            listed.append(dict(row, depth=depth, parent=parent))
+            listed.extend(below)
+    return listed
+
+
+def orphans(include_closed=False):
+    """Sub-agents whose parent closed (and every agent above it): each orphan root's tree, rows marked "orphan_of"."""
+    data = read_children()
+    rows, listed = [], set()
+    for root in orphan_roots(data, live_blocks()):
+        name = data[root].get("name") or root
+        for row in tree(root, include_closed):
+            if row["block"] not in listed:  # a block reachable from two roots is listed once
+                listed.add(row["block"])
+                rows.append(dict(row, orphan_of=name, orphan_root=root))
+    return rows
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    as_json, include_closed, whole_tab = "--json" in args, "--all" in args, "--tab" in args
+    direct, only_orphans = "--direct" in args, "--orphans" in args
+    args = [a for a in args if a not in ("--json", "--all", "--tab", "--tree", "--direct", "--orphans")]
+    if only_orphans:
+        rows = orphans(include_closed)
+        if as_json:
+            print(json.dumps(rows))
+            return
+        for r in rows:
+            indent = "  " * r["depth"] + ("└ " if r["depth"] else "")
+            print(f"{indent + r['label']:<28}  {r['state']:<12}  {r['reference']}  (orphan of {r['orphan_of']})")
+        if not rows:
+            print("no orphaned sub-agents")
+        return
+    target = args[0] if args else os.environ.get("REX_BLOCK")
+    if not target:
+        sys.exit("rex-children: give a block, or run it in a Rex terminal ($REX_BLOCK)")
+    try:
+        parent = resolve_block(target)
+        if whole_tab:
+            parent = main_agent(parent)
+        records = recorded(parent) if parent else []
+    except Gone:  # a closed parent's children can still be listed by its full ID, without --tab
+        parent = target
+        records = recorded(parent)
+    if direct:
+        rows = [dict(r, depth=0, parent=parent) for r in children(records, include_closed)]
+    else:
+        rows = tree(parent, include_closed) if parent and records else []
+    if as_json:
+        print(json.dumps(rows))
+        return
+    if not rows:
+        print(f"no child agents of {target}")
+        return
+    for r in rows:
+        r["shown_label"] = "  " * r["depth"] + ("└ " if r["depth"] else "") + r["label"]
+    width = max(len(r["shown_label"]) for r in rows)
+    for r in rows:
+        detail = r.get("app") or ""
+        if r.get("kind_detail"):
+            detail += f", {r['kind_detail']}" + (f": {r['msg']}" if r.get("msg") else "")
+        state = f"{r['state']} ({detail})" if detail else r["state"]
+        print(f"{r['shown_label']:<{width}}  {state:<28}  {r['reference']}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError) as error:
+        sys.exit(f"rex-children: {error}")

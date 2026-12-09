@@ -1,0 +1,46 @@
+{
+  "_comment": "The single source of every default, read by lua/rex-agent-kit/settings.lua and lib/kit_settings.py. Keys starting with _ are notes. Override anything in ~/.config/rex/rex-agent-kit.lua.",
+  "repo_roots": [],
+  "workspaces": [],
+  "agents": {
+    "claude": {"model": "opus", "effort": "high"},
+    "codex": {"model": "gpt-6.2-sol", "effort": "high"},
+    "gemini": {"model": "gemini-4-neon", "effort": "high"},
+    "copilot": {"model": "grok-4.7", "effort": "high"}
+  },
+  "_prices": "Estimates only, USD per 1M tokens at list price, used for the sub-agents panel's cost column. Override in setup. Claude cache writes are priced at 1.25x (5 min) and 2x (1 h) of input.",
+  "prices": {
+    "claude": {
+      "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.20},
+      "claude-mythos-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.20},
+      "claude-fable-5-1": {"input": 10.0, "output": 50.0, "cache_read": 1.0},
+      "claude-mythos-5-1": {"input": 10.0, "output": 50.0, "cache_read": 1.0},
+      "claude-fable-5": {"input": 10.0, "output": 50.0, "cache_read": 1.0},
+      "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.20},
+      "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.50},
+      "claude-opus-4-8": {"input": 5.0, "output": 25.0, "cache_read": 0.50},
+      "claude-opus-4-7": {"input": 5.0, "output": 25.0, "cache_read": 0.50},
+      "claude-opus-4-6": {"input": 5.0, "output": 25.0, "cache_read": 0.50},
+      "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.10},
+      "claude-sonnet-5": {"input": 2.0, "output": 10.0, "cache_read": 0.20},
+      "claude-sonnet-4-6": {"input": 3.0, "output": 15.0, "cache_read": 0.30},
+      "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01},
+      "claude-haiku-4-5": {"input": 1.0, "output": 5.0, "cache_read": 0.10}
+    },
+    "codex": {
+      "gpt-6.2-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.40, "cache_write": 10.0},
+      "gpt-6.2-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write": 2.5},
+      "gpt-6.1-terra": {"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25}
+    },
+    "gemini": {
+      "gemini 4 neon": {"input": 3.0, "output": 15.0, "cache_read": 0.15}
+    }
+  },
+  "panel": {"width": 0.28},
+  "features": {"workspace_keeper": true, "claude_hooks": true},
+  "credentials": {
+    "_comment": "Credentials come from your environment. To load one from the macOS Keychain instead, set the Keychain item name per agent here (when the agent's variable is unset).",
+    "keychain": {"claude": "", "codex": "", "gemini": "", "copilot": ""}
+  },
+  "keys": {}
+}

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""usage: rex-spawn <name> <rex-agent args...>     (the last one is the task prompt)
+  rex-spawn fixer claude --model opus --effort high "fix the flaky test"
+  rex-spawn reviewer codex -m gpt-6.2-sol -c model_reasoning_effort=high "review the diff"
+
+Starts a child agent (through rex-agent, so with the same account, credentials and default model as a new agent tab)
+in the background, in the current folder, and prints its block ID for rex-wait / rex-send / `rex capture -b`. <name>
+is 1-32 of a-z 0-9 - _ and becomes the block's label. Exits before creating anything when the agent's executable
+can't be found.
+
+The child is a detached block in the parent's session: it runs in no tab. The
+parent's tab gets a narrow sub-agents panel on the right of the parent's pane (bin/rex-panel) listing its children
+with live status. Clicking one there shows it in a pane below the panel (`rex-child show`); `t` there, or picking it
+in ⌘⇧A, opens it as its own tab (`rex-child open`); ⌘W in either puts it back in the background.
+
+A hidden child can spawn children of its own: they are recorded under it, listed below it in its parent's panel
+and in ⌘⇧A, and get a panel of their own in its tab when it is opened. A parent that is in no tab gets no panel
+until then.
+
+Records parent -> child in <state>/children.json (`rex-children` lists them with their status), and starts a detached
+turn tracker (`rex-wait --track`) for rex-wait. Watch all of them with `rex-watch`. A child doesn't end with its
+parent: stop it with `rex block close <block>`. Outside a Rex terminal, set REX_SESSION to the session to use: the child then opens as a
+tab there, and no parent is recorded.
+"""
+import json, os, re, subprocess, sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import kit_env
+from agent_details import flag_value
+from rex_agents import (CHILDREN, Gone, add_child, discard_launch_args, display_name, now_ms, read_children, rex,
+                        stash_launch_args, state_lock)
+
+
+def labels_in(session):
+    blocks = json.loads(rex("block", "ls", "-s", session, "--json")).get("blocks") or []
+    windows = json.loads(rex("window", "ls", "-s", session, "--json")).get("windows") or []
+    return {item.get("label") for item in blocks + windows}
+
+
+def agent_command(agent_args):
+    """rex-agent's command line: the kind, and a private file holding the rest of the launch flags (see
+    stash_launch_args), so no flag, credential or task prompt reaches Rex's command line or children.json."""
+    return [*kit_env.tool("rex-agent"), agent_args[0], "--launch-file", stash_launch_args(agent_args[1:])]
+
+
+def started(agent_args, start):
+    """start(command) for a fresh agent command; its launch file is removed again when the start fails."""
+    command = agent_command(agent_args)
+    try:
+        return start(command)
+    except BaseException:
+        discard_launch_args(command[-1])
+        raise
+
+
+def detached_child(session, name, agent_args):
+    created = started(agent_args, lambda command: json.loads(rex(
+        "api", "call", "-s", session, "session.new_block", json.dumps({
+            "flavor": "com.superlogical.terminal.shell", "label": name,
+            "options": {"command": command, "cwd": os.getcwd()}}))))
+    return created["block_id"]
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if args else 2)
+    if len(args) < 2:
+        sys.exit("usage: rex-spawn <name> <rex-agent args...>")
+    name, agent_args = args[0], args[1:]
+    if not re.fullmatch(r"[a-z0-9_-]{1,32}", name):
+        sys.exit("rex-spawn: <name> must be 1-32 of a-z 0-9 - _")
+    if agent_args[0] not in ("claude", "codex", "gemini", "copilot"):
+        sys.exit("rex-spawn: the agent must be claude, codex, gemini or copilot")
+    kit_env.agent_binary(agent_args[0])  # before any block exists, so a missing agent leaves nothing behind
+    parent = os.environ.get("REX_BLOCK", "")
+    with state_lock(CHILDREN):
+        if parent:
+            info = json.loads(rex("block", "inspect", "--json", "--", parent))
+            session = info["session_id"]  # a parent in no tab (itself a hidden child) works too: no panel yet
+        else:
+            session = os.environ.get("REX_SESSION", "")
+            if not session:
+                sys.exit("rex-spawn: not in a Rex terminal ($REX_BLOCK unset); set REX_SESSION to the session to use")
+        if name in labels_in(session):
+            sys.exit(f"rex-spawn: the name {name!r} is already in use in that session")
+        if parent:
+            parent_name = display_name(parent)
+            child = detached_child(session, name, agent_args)
+            try:
+                add_child(parent, parent_name, session, {
+                    "name": name, "label": name, "block": child, "kind": agent_args[0],
+                    "model": flag_value(agent_args[1:], "--model", "-m"),
+                    "effort": flag_value(agent_args[1:], "--effort", "--reasoning-effort"),
+                    "cwd": os.getcwd(), "started": now_ms()})
+            except (OSError, ValueError):
+                try:
+                    rex("block", "close", child)
+                except RuntimeError as error:
+                    print(f"rex-spawn: could not close the unrecorded child {child}: {error}", file=sys.stderr)
+                raise
+        else:
+            created = started(agent_args, lambda command: json.loads(rex(
+                "run", "-s", session, "-c", os.getcwd(), "--focus=false", "--json", "--label=" + name, "--", *command)))
+            child = created["block_ids"][0]
+    if parent:  # after the children lock is released: rex-child takes it too
+        subprocess.run([*kit_env.tool("rex-child"), "panel", parent], stdout=subprocess.DEVNULL)
+    subprocess.Popen([*kit_env.tool("rex-wait"), "--track", child], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(child)
+    if parent:  # stderr, so `b=$(rex-spawn …)` still gets only the ID
+        print("rex-spawn: watch all your children with `rex-watch` (Claude: a background Monitor; Codex/Gemini: "
+              "rerun `rex-watch --once` after each line): it prints a line when one needs you or ends its turn. "
+              "Waiting on one child at a time misses the others.",
+              file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError) as error:
+        sys.exit(f"rex-spawn: {error}")

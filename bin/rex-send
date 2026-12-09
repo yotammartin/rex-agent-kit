@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""usage: rex-send <block> <message...>
+
+Submits a message to the Claude, Codex or agy (Gemini) agent in a Rex block (not Copilot: rex-send can't read its input
+box reliably, so it refuses at once and you type the message in its tab), only when nobody is using it: its input
+box holds no typed text on two checks in a row and the agent isn't blocked on a dialog. Checks every 3 s for up to
+3 minutes, then gives up without sending (exit 1), so a person's half-typed draft is never submitted with the message
+and nothing is typed into a permission or trust dialog. The text is pasted (bracketed paste when the agent enables
+it) and followed by Enter. Start it with "From <name> [<your $REX_BLOCK>]:" so the receiver knows who wrote.
+"""
+import json, os, re, sys, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import prompt_parser
+from rex_agents import (STATE, Gone, NEEDS_SOMEONE, agent_processes, agent_status, process_status, resolve_block, rex,
+                        safe_name, state_lock)
+
+INTERVAL, LIMIT = 3, 180
+
+
+CURSOR_FORWARD = re.compile(r"\x1b\[(\d*)C")
+CURSOR_POSITION = re.compile(r"\x1b\[(\d+);(\d+)H$")
+CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+GLYPHS = {"claude": "❯", "codex": "›", "gemini": ">"}
+
+
+def input_text(block, kind, parser):
+    """Read the input line at the actual terminal cursor, excluding older prompt lines and wrapped drafts."""
+    rows = json.loads(rex("block", "call", "-b", block, "size"))["rows"]
+    screen = json.loads(rex("block", "call", "-b", block, "format",
+                            '{"format":"vt","extra_cursor":true}'))["content"]
+    cursor = CURSOR_POSITION.search(screen)
+    if not cursor or not 1 <= int(cursor[1]) <= rows:
+        return None
+    # The VT snapshot can end on an empty last row just before the cursor escape.
+    visible = re.split(r"\r?\n", screen[:cursor.start()])[-rows:]
+    if len(visible) != rows:
+        return None
+    index = int(cursor[1]) - 1
+    line = visible[index]
+    line = CURSOR_FORWARD.sub(lambda m: " " * int(m.group(1) or 1), line)
+    clean = parser.SGR.sub("", parser.OTHER_ESCAPE.sub("", line)).lstrip()
+    if not clean.startswith(GLYPHS[kind]):
+        return None
+    if index + 1 < rows:
+        below = parser.SGR.sub("", parser.OTHER_ESCAPE.sub("", visible[index + 1])).strip()
+        if below and not re.fullmatch(r"[─━═ ]+", below):
+            return None  # the cursor can be on the first empty row of a draft with more text below it
+    return parser.typed_after_prompt(line)
+
+
+def bracketed_paste(block):
+    modes = json.loads(rex("block", "call", "-b", block, "modes")).get("modes") or []
+    return any(m.get("name") == "bracketed_paste" and m.get("set") for m in modes)
+
+
+def submit(block, message, bracketed):
+    if bracketed:
+        text = "\x1b[200~" + message + "\x1b[201~"
+    else:
+        text = re.sub(r"[\r\n\t]", " ", message)
+    rex("send", "-b", block, "--", text + "\r")
+
+
+def agent(block):
+    process = process_status(block)
+    if process.get("last_exit") is not None:
+        raise Gone(f"{block}'s program has exited")
+    detected = next(agent_processes(process), None)
+    if not detected:
+        return None
+    return detected[0], detected[1]["pid"]
+
+
+def effective_state(block):
+    """The state rex-wait and rex-watch act on: a secondary blocked record or a startup modal counts, not only the root."""
+    return agent_status(block).get("state")
+
+
+def send_when_ready(block, message):
+    parser = prompt_parser
+    deadline = time.monotonic() + LIMIT
+    last = None
+    while True:
+        running = agent(block)
+        if running and running[0] not in GLYPHS:
+            sys.exit(f"rex-send: not sent: {block} runs {running[0]}, whose input box rex-send can't read reliably "
+                     "(it could submit over a draft); type the message in its tab")
+        state = effective_state(block)
+        text = input_text(block, running[0], parser) if running and state not in NEEDS_SOMEONE else None
+        if text == "" and last == running:
+            bracketed = bracketed_paste(block)
+            if effective_state(block) not in NEEDS_SOMEONE and agent(block) == running:
+                if input_text(block, running[0], parser) == "" and effective_state(block) not in NEEDS_SOMEONE:
+                    submit(block, message, bracketed)
+                    return
+        last = running if text == "" else None
+        if time.monotonic() >= deadline:
+            reason = ("needs attention" if state in NEEDS_SOMEONE else "has no active agent input box" if text is None
+                      else "has a draft in its input box")
+            sys.exit(f"rex-send: not sent after {LIMIT}s: {block} {reason}")
+        time.sleep(INTERVAL)
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) == 2 else 2)
+    if len(sys.argv) < 3:
+        sys.exit("usage: rex-send <block> <message...>")
+    try:
+        block = resolve_block(sys.argv[1])
+    except Gone:
+        sys.exit(f"rex-send: {sys.argv[1]} not found (closed, or ambiguous label)")
+    message = " ".join(sys.argv[2:])
+    if not message.strip() or CONTROLS.search(message):
+        sys.exit("rex-send: give a nonempty message without terminal control characters")
+    try:
+        with state_lock(os.path.join(STATE, "send", safe_name(block)), blocking=False):
+            send_when_ready(block, message)
+    except BlockingIOError:
+        sys.exit(f"rex-send: another sender is already waiting for {block}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (RuntimeError, OSError, ValueError) as error:
+        sys.exit(f"rex-send: {error}")

@@ -1,0 +1,62 @@
+-- Options for rex-agent-kit. Uncomment and edit what you want to change; everything else keeps its default.
+-- Rex reads this file when it loads init.lua (`rex config reload` after editing).
+return {
+-- folders whose git repos 'New Workspace' offers, e.g. { "~/Code" }
+-- repo_roots = {},
+-- folders seeded as workspaces once, e.g. { "~/Code/my-project" }
+-- workspaces = {},
+-- agents = {
+--   claude = { model = "opus", effort = "high" },
+--   codex = { model = "gpt-6.2-sol", effort = "high" },
+--   gemini = { model = "gemini-4-neon", effort = "high" },
+--   copilot = { model = "grok-4.7", effort = "high" },
+-- },
+-- estimates only, USD per 1M tokens at list price; override per model
+-- prices = {
+--   claude = {
+--     ["claude-fable-5-2"] = { input = 8.0, output = 40.0, cache_read = 0.2 },
+--     ["claude-mythos-5-2"] = { input = 8.0, output = 40.0, cache_read = 0.2 },
+--     ["claude-fable-5-1"] = { input = 10.0, output = 50.0, cache_read = 1.0 },
+--     ["claude-mythos-5-1"] = { input = 10.0, output = 50.0, cache_read = 1.0 },
+--     ["claude-fable-5"] = { input = 10.0, output = 50.0, cache_read = 1.0 },
+--     ["claude-opus-5-5"] = { input = 4.0, output = 20.0, cache_read = 0.2 },
+--     ["claude-opus-5"] = { input = 5.0, output = 25.0, cache_read = 0.5 },
+--     ["claude-opus-4-8"] = { input = 5.0, output = 25.0, cache_read = 0.5 },
+--     ["claude-opus-4-7"] = { input = 5.0, output = 25.0, cache_read = 0.5 },
+--     ["claude-opus-4-6"] = { input = 5.0, output = 25.0, cache_read = 0.5 },
+--     ["claude-sonnet-5-5"] = { input = 2.0, output = 10.0, cache_read = 0.1 },
+--     ["claude-sonnet-5"] = { input = 2.0, output = 10.0, cache_read = 0.2 },
+--     ["claude-sonnet-4-6"] = { input = 3.0, output = 15.0, cache_read = 0.3 },
+--     ["claude-haiku-5-5"] = { input = 0.1, output = 0.5, cache_read = 0.01 },
+--     ["claude-haiku-4-5"] = { input = 1.0, output = 5.0, cache_read = 0.1 },
+--   },
+--   codex = {
+--     ["gpt-6.2-astra"] = { input = 8.0, output = 40.0, cache_read = 0.4, cache_write = 10.0 },
+--     ["gpt-6.2-sol"] = { input = 2.0, output = 10.0, cache_read = 0.1, cache_write = 2.5 },
+--     ["gpt-6.1-terra"] = { input = 1.0, output = 5.0, cache_read = 0.05, cache_write = 1.25 },
+--   },
+--   gemini = {
+--     ["gemini 4 neon"] = { input = 3.0, output = 15.0, cache_read = 0.15 },
+--   },
+-- },
+-- width is a fraction of the pane
+-- panel = {
+--   width = 0.28,
+-- },
+-- opt-in features that act outside the kit
+-- features = {
+--   workspace_keeper = true,
+--   claude_hooks = true,
+-- },
+-- Keychain item name per agent, used only when the agent's variable is unset
+-- credentials = {
+--   keychain = {
+--     claude = "",
+--     codex = "",
+--     gemini = "",
+--     copilot = "",
+--   },
+-- },
+-- override name = "cmd+shift+k" to remap, or false to unbind
+-- keys = {},
+}

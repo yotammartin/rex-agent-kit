@@ -1,0 +1,144 @@
+# rex-agent-kit
+
+Multi-agent workspaces for the [Rex](https://www.superlogical.com/rex) terminal: Claude Code, Codex, Gemini and Copilot
+tabs, child agents with a live panel, and the keys to move between them.
+
+<!-- demo video: TODO -->
+
+Not affiliated with or endorsed by Superlogical; Rex is a trademark of its owner.
+
+## What you get
+
+- **Workspaces.** A workspace is a Rex session tied to one folder. New agent tabs open in that folder. "New
+  Workspace…" (⌘N, then Workspace…) offers git repos found under your `repo_roots`, or takes a typed path. With the
+  optional workspace keeper, a workspace whose last tab closes is recreated in place.
+- **New agent tabs.** ⌘⇧C Claude Code, ⌘⇧X Codex, ⌘⇧G Gemini (Antigravity CLI, `agy`), ⌘⇧K GitHub Copilot CLI. Each
+  starts with the default model and effort from your options. Each agent keeps its own account, config and approval
+  mode: the kit never answers a prompt or turns on an auto mode.
+- **Child agents.** An agent runs `rex-spawn <name> <agent> "<task>"` and gets a hidden child: it runs in the
+  parent's session but in no tab. Children can spawn children. `rex-watch` reports when any of them needs you or
+  finishes; `rex-wait`, `rex-send` and `rex-children` wait on, message and list them.
+- **The sub-agents panel.** A narrow pane on the right of the parent lists its children (nested ones indented): the
+  agent's icon, name, folder, a status badge (working, needs you, done, idle), model and effort, an estimated cost,
+  and a footer total. Click a row, or move with ↑/↓ and Enter, to show that child in a pane below the panel;
+  `h` or Esc hides it, `t` opens it as its own tab, `x` then `y` stops it. Hidden children keep running.
+- **Keys.** ⌘⇧A lists a parent's sub-agents, ⌘⇧H searches past Claude, Codex and Gemini conversations and resumes
+  one, ⌘⇧O opens the file path on the clipboard, ⌥⌘C copies an agent's reference for `rex-send`. Every binding
+  and its override name: [docs/keys.md](docs/keys.md).
+- **Claude hooks (optional).** Record Claude's conversation for Agent History and `rex-context`, and report a Claude
+  turn that left a background shell running as idle instead of working.
+
+## Requirements
+
+- macOS, with the Rex app and its CLI. Homebrew's `rex` is an unrelated tool. Link Rex's CLI where the installer
+  finds it:
+  `ln -s "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" ~/.local/bin/rex`
+- Remote Control turned on in the Rex app, for the actions that drive the app (switching to a child's tab, focusing a
+  conversation picked in Agent History).
+- Python 3.9 or newer. `swift` (Xcode's command line tools) draws the panel's icons from Rex.app's glyphs; without it
+  the panel uses text glyphs. `glow` is optional: Markdown files open in `less` without it.
+- Whichever agents you use, installed and signed in: `claude`, `codex`, `agy`, `copilot`.
+
+## Install
+
+```sh
+git clone https://github.com/yotammartin/rex-agent-kit ~/.local/share/rex-agent-kit
+~/.local/share/rex-agent-kit/bin/rex-agent-kit install
+```
+
+The installer prints what it would change and asks y/N per feature before it writes anything outside the clone.
+
+| Feature | What it changes |
+|---|---|
+| `init` | Inserts a marked block into `~/.config/rex/init.lua` (before the first non-comment line, so your own bindings win) and creates `~/.config/rex/rex-agent-kit.lua`, the options file, when it is missing. |
+| `cli` | Links `bin/rex-*` into `~/.local/bin`. Never replaces a file or link that isn't the kit's own; it reports the conflict. |
+| `skill` | Copies Rex's own Claude skill to `~/.claude/skills/rex`, when absent. |
+| `claude-hooks` | Adds a SessionStart and a Stop hook to `~/.claude/settings.json`; they do nothing outside a Rex terminal. |
+| `workspace-keeper` | A LaunchAgent, `dev.rex-agent-kit.workspaces`, that runs `rex-workspaces watch`. |
+
+Then `rex config reload`, and `~/.local/share/rex-agent-kit/bin/rex-agent-kit doctor`.
+
+Without prompts: `rex-agent-kit install --plan` prints the changes as JSON and writes nothing;
+`rex-agent-kit install --yes --only=init,cli` applies exactly the named features. Re-running is safe.
+
+### With your agent
+
+Tell your coding agent: "Install rex-agent-kit from https://github.com/yotammartin/rex-agent-kit; follow its
+AGENTS.md." [AGENTS.md](AGENTS.md) has it run `--plan`, show you the plan, and apply only the features you choose.
+
+## Configuration
+
+Edit `~/.config/rex/rex-agent-kit.lua`; it returns a table, and every option in it is commented out. Defaults live in
+[defaults.json](defaults.json). Your values merge over them; an unknown or mistyped option fails the config load with
+its name. After editing: `rex config reload`, then `rex-agent-kit publish`, which writes the merged options where
+the kit's tools read them (the kit's actions also do this on first use). Until then the tools use the defaults.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `repo_roots` | `{}` | Folders whose git repos, one or two levels down, "New Workspace…" offers. |
+| `workspaces` | `{}` | Folders seeded as workspaces once, the first time `rex-workspaces ensure` or `watch` runs. After that `rex-workspaces add` and `rm` own the list. |
+| `agents.<kind>.model`, `.effort` | claude `opus`/`high`, codex `gpt-6.2-sol`/`high`, gemini `gemini-4-neon`/`high`, copilot `grok-4.7`/`high` | Passed to the agent unless you pass your own flag or resume a conversation. An empty string leaves the agent's own default. |
+| `prices.<claude\|codex\|gemini>.<model>.{input, output, cache_read, cache_write}` | a list-price table in `defaults.json` | The panel's cost estimates, in USD per 1M tokens; each rate from 0 to 10000. Estimates only. |
+| `panel.width` | `0.28` | Fraction of the parent's pane the panel takes, from 0.1 to 0.6. |
+| `credentials.keychain.<kind>` | `""` for each | Name of a macOS Keychain item to read into the agent's key variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`), only when that variable is unset. Empty reads nothing. |
+| `keys.<name>` | `{}` | `"cmd+shift+k"` remaps a binding, `false` unbinds it. Names: [docs/keys.md](docs/keys.md). |
+| `features.workspace_keeper`, `features.claude_hooks` | `true` | Off switches for the keeper and the Claude hooks. Each only runs once installed with `rex-agent-kit install`; set `false` to pause it without uninstalling. |
+
+Your own `rex.bind` calls after the loader block override the kit's.
+
+## Commands
+
+`rex-agent-kit install | uninstall | doctor`, and the tools below (on your `PATH` with the `cli` feature; the key
+bindings call them by absolute path either way). `rex-spawn`, `rex-watch`, `rex-wait`, `rex-send`, `rex-children`,
+`rex-child`, `rex-workspaces` and `rex-agent` print their usage with `--help`.
+
+| Command | What it does |
+|---|---|
+| `rex-agent <claude\|codex\|gemini\|copilot> [args]` | Starts an agent with the configured model and effort. What the kit's tabs and `rex-spawn` run. |
+| `rex-spawn <name> <agent> [args] "<task>"` | Starts a hidden child and prints its block ID. `<name>`: 1-32 of `a-z 0-9 - _`. |
+| `rex-watch [--once] [parent]` | One line each time a child needs someone, resumes, finishes or exits; exits when all have stopped. |
+| `rex-wait [--next] <child> [seconds]` | Blocks until one agent ends its turn, is blocked or exits. |
+| `rex-send <child> <message>` | Submits a message, only when nobody is typing in the agent and it isn't blocked on a dialog. |
+| `rex-children [--json] [--direct]`, `rex-ref`, `rex-context` | List children as a tree; print a block's reference; print an agent's context size. |
+| `rex-child show\|open\|hide\|stop` | Show a child below the panel or in its own tab, hide it, stop it. |
+| `rex-workspaces ls\|add\|rm\|repos\|ensure\|watch` | Manage workspaces. |
+| `rex-history`, `rex-find-conversation`, `rex-md`, `rex-tab-groups`, `rex-panel` | Behind Agent History, the file viewer, tab groups (⌘G) and the panel. |
+
+Recipes for agents: [docs/agent-workflows.md](docs/agent-workflows.md).
+
+## Uninstall
+
+`rex-agent-kit uninstall` (`--plan` to preview, `--yes` to skip the questions) reverses exactly what the installer
+recorded: the loader block, the options file when unedited, the links, the skill, the hook entries, the LaunchAgent.
+It leaves anything that changed since install, and says so. An edited `init.lua` keeps a `.bak-rex-agent-kit-<time>` copy next to
+it, which you can delete. Claude's `settings.json` is never copied, since it can hold credentials. Then `rex config reload`, and delete the clone and `~/.local/state/rex-agent-kit` if you want them gone.
+
+## Troubleshooting
+
+Run `rex-agent-kit doctor` (`--json` too). Each check prints `ok`, `info`, `warn` or `problem` with a fix; it exits 1
+only on a problem. It checks that `rex` is Rex's CLI, whether the Rex app is connected and Remote Control is on, the
+loader block, published settings, each feature, and which agents are on `PATH`. To tell whether Remote Control is on, it
+asks the app to select a session that doesn't exist, which changes nothing. `doctor --check-config` also runs
+`rex config check` on your `init.lua`; that is off by default because it evaluates your whole config.
+
+- **"no `rex` on PATH" or "not Rex's CLI".** Link Rex's CLI as in Requirements, and put it before Homebrew's.
+- **A key does nothing.** The kit's bindings come from `init.lua`; run `rex config reload`. A binding of yours made
+  after the loader block wins. Actions that drive the app need Remote Control.
+- **Settings look stale.** `rex-agent-kit publish`.
+- **An agent tab fails to start.** The error names the executable. Tools look in `~/.local/bin`, `/opt/homebrew/bin` and
+  `/usr/local/bin`, then `PATH`; `$REX_AGENT_KIT_AGENT_DIRS` (colon-separated) replaces that folder list.
+- **After a Rex server restart.** Resume past conversations from ⌘⇧H.
+
+## Limits
+
+- macOS only.
+- The kit never auto-approves anything. Each agent's own auto or approval mode is your choice, made in that agent.
+- The `rex-*` tools talk to a local Rex server and refuse a remote `REX_SERVER`; use `rex -S <host>` directly for
+  remote hosts.
+- Cost figures are list-price estimates from token counts, for Claude, Codex and Gemini. Copilot tabs aren't recorded
+  for Agent History or `rex-context`, and `rex-send` refuses Copilot children (type in their tab).
+- What the kit uses from Rex: [docs/rex-features-used.md](docs/rex-features-used.md).
+
+## License
+
+[MIT](LICENSE).

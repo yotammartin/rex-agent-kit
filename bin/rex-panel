@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""usage: rex-panel <parent block>
+
+The sub-agents panel rex-spawn opens on the right of a parent agent's pane, laid out like Rex's sidebar. It lists the
+parent's children and, indented below each with └, that child's own children. Each child:
+
+  [icon] fixer  ~/Code/app                     ⠹ working
+         Haiku 5.5 · high · $0.04 · 12m · active 3s ago   (finished: · ran 12m · done 3s ago)
+
+The icon is the agent's tile as Rex's sidebar draws it (Rex's own glyphs, drawn once by lib/agent_icons.swift and
+shown with the kitty graphics protocol, which Rex's terminal supports). Without it, a coloured ✻ / ◆ / ✦. The selected
+child sits on a rounded highlight drawn the same way. The badge is the live status: a spinner while it works, a red
+"needs you" when it waits on a permission or hit an error, "done" or "idle" otherwise. The second line has the model
+and effort, the estimated cost (list prices from token counts, lib/agent_details.py; "~" when part of it couldn't be
+priced), the time since it started and its last activity. The footer totals the cost.
+
+Click a child, or move with ↑/↓ (j/k) and press Enter, to show it in a pane below the panel, in the panel's column
+(rex-child show); the child shown there before goes back to the background. The shown child is marked with an accent
+bar and "▾ below". h or Esc hides it again (so does ⌘W in its pane; closing the pane is guarded by the workspace
+keeper). t opens the selected child as its own tab instead (rex-child open); ⌘W on that tab puts it back. x asks to stop
+the selected child (y confirms). It exits when the parent's block is gone.
+"""
+import base64, contextlib, curses, io, os, select, shutil, subprocess, sys, termios, time, tty, zlib, struct
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+sys.dont_write_bytecode = True
+LIB = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
+sys.path.insert(0, LIB)
+import kit_env
+from rex_agents import STATE, Gone, block_snapshot, read_children, rex
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+# In-process, so agent_details' per-file cost cache lasts across refreshes.
+_loader = SourceFileLoader("rex_children", os.path.join(BIN, "rex-children"))
+CHILDREN = module_from_spec(spec_from_loader("rex_children", _loader))
+_loader.exec_module(CHILDREN)
+# In-process too, so showing a child costs one server call rather than a Python start and block lookups.
+_loader = SourceFileLoader("rex_child", os.path.join(BIN, "rex-child"))
+CHILD = module_from_spec(spec_from_loader("rex_child", _loader))
+_loader.exec_module(CHILD)
+ICONS = os.path.join(STATE, "icons")
+REFRESH = 2.0
+RESIZE_SETTLE = 0.3  # seconds without a resize after which a drag of the panel's border counts as finished
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+CARD = 3  # lines per child, with the gap
+TEXT = 7  # where a direct child's text starts, after its two-line icon
+INDENT = 3  # per level of a child's own children
+TOP = 1
+SYMBOLS = {"claude": ("✻", 208), "codex": ("◆", 252), "gemini": ("✦", 75), "copilot": ("◉", 141)}  # fallback icon, 256-colour
+IMAGE_IDS = {"claude": 1, "codex": 2, "gemini": 3, "copilot": 4}
+HIGHLIGHT_ID = 9
+WORKING, ATTENTION, DONE, DIM, ACCENT = 1, 2, 3, 4, 5  # colour pairs
+ICON_PAIRS = {"claude": 6, "codex": 7, "gemini": 8, "copilot": 9}
+
+
+def load(parent):
+    """The parent's rows, "gone" when its block closed, "slotted" when it is shown below another agent's panel (which
+    lists its children already), or None when the server didn't answer (keep what is shown). Runs off the UI thread."""
+    data = read_children()
+    if any(entry.get("slot") == parent for entry in data.values()):
+        return "slotted"
+    try:
+        snapshot = block_snapshot(CHILDREN.descendants(parent, data) | {parent})
+        if parent not in snapshot:
+            return "gone"
+        return CHILDREN.tree(parent, False, with_details=True, snapshot=snapshot)
+    except (RuntimeError, OSError, ValueError):
+        return None
+
+
+def close_self(parent):
+    """Close this panel's own block (an exited program leaves its pane open) and forget it as the parent's panel."""
+    block = os.environ.get("REX_BLOCK")
+    with CHILD.state_lock(CHILD.CHILDREN):
+        data = read_children()
+        entry = data.get(parent) or {}
+        if not block or entry.get("panel") != block:
+            return
+        entry.pop("panel", None)
+        CHILD.write_json(CHILD.CHILDREN, data)
+    try:
+        rex("block", "close", block)
+    except RuntimeError:
+        pass
+
+
+# --- terminal graphics -------------------------------------------------------------------------------------------
+
+def ask_terminal(query, until, timeout=1.0):
+    """Send a query, return the reply (before curses starts: raw mode on stdin)."""
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setraw(fd)
+    try:
+        os.write(1, query)
+        reply, end = b"", time.monotonic() + timeout
+        while time.monotonic() < end and until not in reply:
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if ready:
+                reply += os.read(fd, 1024)
+        return reply
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def probe_graphics():
+    """(kitty graphics supported, (cell width, cell height) in pixels, dark background)."""
+    if not sys.stdin.isatty():
+        return False, (8, 16), False
+    # The device-attributes query after the graphics one ends the reply even on a terminal that ignores graphics.
+    reply = ask_terminal(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c", b"c")
+    supported = b"_Gi=31;OK" in reply
+    cell = (8, 16)
+    size = ask_terminal(b"\x1b[16t", b"t", 0.5)
+    try:
+        height, width = (int(x) for x in size.split(b"[6;", 1)[1].rstrip(b"t").split(b";"))
+        cell = (width, height)
+    except (IndexError, ValueError):
+        pass
+    background = ask_terminal(b"\x1b]11;?\x1b\\", b"\\", 0.5)
+    dark = False
+    try:
+        red, green, blue = (int(x[:2], 16) for x in background.split(b"rgb:", 1)[1].split(b"\x1b")[0].split(b"/"))
+        dark = (red * 299 + green * 587 + blue * 114) / 1000 < 128
+    except (IndexError, ValueError):
+        pass
+    return supported, cell, dark
+
+
+def icon_files():
+    """The agent tiles, drawn from Rex.app's glyphs once and cached; {} (text glyphs instead) when Rex.app's icon
+    bundle or swift is missing."""
+    wanted = {kind: os.path.join(ICONS, kind + ".png") for kind in IMAGE_IDS}
+    bundle = kit_env.icon_bundle()
+    if not all(os.path.exists(path) for path in wanted.values()) and bundle and shutil.which("swift"):
+        os.makedirs(ICONS, exist_ok=True)
+        try:
+            subprocess.run(["swift", os.path.join(LIB, "agent_icons.swift"), ICONS, bundle], timeout=60,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return {kind: path for kind, path in wanted.items() if os.path.exists(path)}
+
+
+def png(width, height, pixel):
+    """A PNG of `pixel(x, y) -> (r, g, b, a)`."""
+    rows = b"".join(b"\x00" + b"".join(bytes(pixel(x, y)) for x in range(width)) for y in range(height))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
+
+
+def rounded(width, height, radius, colour):
+    """A rounded rectangle, antialiased at the corners."""
+    def pixel(x, y):
+        cx = min(max(x + 0.5, radius), width - radius)
+        cy = min(max(y + 0.5, radius), height - radius)
+        distance = ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2) ** 0.5
+        cover = max(0.0, min(1.0, radius - distance + 0.5))
+        return (*colour[:3], int(colour[3] * cover))
+    return png(width, height, pixel)
+
+
+class Graphics:
+    """Images drawn with the kitty graphics protocol beside curses' text, re-placed only when the layout changes."""
+
+    def __init__(self, cell, dark):
+        self.cell, self.dark, self.placed, self.highlight_size, self.loaded = cell, dark, None, None, False
+        self.highlights = {}  # size -> PNG: drawing it pixel by pixel in Python is slow, and resend() asks again
+        self.icons = icon_files()
+
+    def load_icons(self):
+        """Images belong to the screen they were sent on: send them once curses is on its alternate screen."""
+        for kind, path in self.icons.items():
+            with open(path, "rb") as f:
+                self.send(IMAGE_IDS[kind], f.read())
+        self.loaded = True
+
+    def resend(self):
+        """Send and place everything again. The app only gets images sent while it shows the pane, so a panel in a
+        tab that wasn't on screen would otherwise stay without them; a resized pane loses them too."""
+        self.loaded, self.placed, self.highlight_size = False, None, None
+
+    def send(self, image, data):
+        encoded = base64.standard_b64encode(data)
+        chunks = [encoded[i:i + 4096] for i in range(0, len(encoded), 4096)] or [b""]
+        out = b""
+        for i, piece in enumerate(chunks):
+            keys = f"a=t,f=100,i={image},q=2," if i == 0 else ""
+            out += b"\x1b_G" + f"{keys}m={int(i < len(chunks) - 1)}".encode() + b";" + piece + b"\x1b\\"
+        os.write(1, out)
+
+    def place(self, layout, width):
+        """layout: [(y, x, kind)] icons and an optional highlight (y, rows); placed again only when it changed."""
+        if layout == self.placed:
+            return
+        if not self.loaded:
+            self.load_icons()
+        out = b"\x1b7\x1b_Ga=d,d=a,q=2\x1b\\"  # remove our placements (the images stay loaded)
+        icons, highlight = layout
+        if highlight:
+            y, rows = highlight
+            size = (width * self.cell[0], rows * self.cell[1])
+            if size != self.highlight_size:
+                if size not in self.highlights:
+                    if len(self.highlights) >= 8:  # a border drag passes through many widths
+                        self.highlights.pop(next(iter(self.highlights)))
+                    colour = (255, 255, 255, 22) if self.dark else (0, 0, 0, 16)
+                    self.highlights[size] = rounded(*size, min(size[1] // 3, 14), colour)
+                self.send(HIGHLIGHT_ID, self.highlights[size])
+                self.highlight_size = size
+            out += f"\x1b[{y + 1};1H\x1b_Ga=p,i={HIGHLIGHT_ID},p=1,c={width},r={rows},C=1,z=-1,q=2\x1b\\".encode()
+        for n, (y, x, kind) in enumerate(icons, start=1):
+            out += f"\x1b[{y + 1};{x + 1}H\x1b_Ga=p,i={IMAGE_IDS[kind]},p={n + 1},c=4,r=2,C=1,q=2\x1b\\".encode()
+        os.write(1, out + b"\x1b8")
+        self.placed = layout
+
+    def clear(self):
+        os.write(1, b"\x1b_Ga=d,d=A,q=2\x1b\\")
+
+
+# --- text --------------------------------------------------------------------------------------------------------
+
+def ago(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
+    return f"{seconds // 86400}d"
+
+
+def last_activity(row):
+    try:
+        return datetime.fromisoformat(row["updated_at"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def model_text(row):
+    model = row.get("model") or ""
+    if model.startswith("claude-"):  # claude-haiku-5-5-20261001 -> Haiku 5.5
+        parts = model.split("-")[1:]
+        version = [p for p in parts[1:] if p.isdigit() and len(p) < 3]
+        model = parts[0].capitalize() + (" " + ".".join(version) if version else "")
+    elif model.startswith("gemini-"):
+        model = model.replace("gemini-", "Gemini ").replace("-", " ")
+    return " · ".join(x for x in (model, row.get("effort")) if x)
+
+
+def cost_text(row):
+    cost = row.get("cost")
+    if cost is None:
+        return ""
+    return ("~" if row.get("partial") else "") + (f"${cost:.2f}" if cost >= 0.01 else "<$0.01")
+
+
+def short_folder(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path and path.startswith(home) else (path or "")
+
+
+def badge(row, frame):
+    state = row.get("state")
+    if state == "working":
+        return f"{SPINNER[frame % len(SPINNER)]} working", curses.color_pair(WORKING) | curses.A_BOLD
+    if state in ("blocked", "error"):
+        return " ● needs you ", curses.color_pair(ATTENTION) | curses.A_REVERSE | curses.A_BOLD
+    if state == "done":
+        return "✓ done", curses.color_pair(DONE)
+    if state == "idle":
+        return "○ idle", curses.color_pair(DIM)
+    return state or "?", curses.color_pair(DIM)
+
+
+def put(screen, y, x, text, attr=0, width=None):
+    """Write text clipped to `width` columns (default: to the panel's edge), ending in … when cut."""
+    _, cols = screen.getmaxyx()
+    room = min(width if width is not None else cols, cols - 1 - x)
+    if room <= 0 or not text:
+        return 0
+    if len(text) > room:
+        text = text[:room - 1] + "…"
+    try:
+        screen.addstr(y, x, text, attr)
+    except curses.error:
+        pass
+    return len(text)
+
+
+def right(screen, y, text, attr=0):
+    _, cols = screen.getmaxyx()
+    put(screen, y, max(cols - 2 - len(text), 0), text, attr)
+
+
+def draw_card(screen, y, row, frame, now, images):
+    _, cols = screen.getmaxyx()
+    shift = INDENT * row.get("depth", 0)
+    if shift:
+        put(screen, y, shift - 1, "└", curses.color_pair(DIM))
+    label, label_attr = badge(row, frame)
+    kind = row.get("kind")
+    if not images or kind not in images:
+        symbol = SYMBOLS.get(kind, ("•", None))[0]
+        put(screen, y, 3 + shift, symbol, curses.color_pair(ICON_PAIRS.get(kind, DIM)) | curses.A_BOLD)
+    room = max(cols - TEXT - shift - 1 - len(label) - 2, 4)
+    name = (row.get("label") or row.get("name") or "agent") + \
+        ("  ▸ tab" if row.get("shown") else "  ▾ below" if row.get("here") else "")
+    attr = curses.color_pair(ACCENT) | curses.A_BOLD if row.get("here") else 0 if row.get("open") else curses.color_pair(DIM)
+    used = put(screen, y, TEXT + shift, name, attr, width=room)
+    if used < room - 2:
+        put(screen, y, TEXT + shift + used + 1, short_folder(row.get("cwd")), curses.color_pair(DIM), width=room - used - 1)
+    right(screen, y, label, label_attr)
+    bits = [model_text(row), cost_text(row)]
+    seen = last_activity(row)
+    finished = row.get("state") in ("done", "idle") and seen
+    if row.get("started"):  # a finished agent's run time stops at its last report
+        bits.append(("ran " if finished else "") + ago(max((seen if finished else now) - row["started"] / 1000, 0)))
+    if seen:
+        verb = row.get("state") if finished else "active"
+        bits.append(verb + " " + ("now" if now - seen < 5 else ago(now - seen) + " ago"))
+    if row.get("state") in ("blocked", "error") and (row.get("msg") or row.get("kind_detail")):
+        bits.append(row.get("msg") or row.get("kind_detail"))
+    put(screen, y + 1, TEXT + shift, " · ".join(b for b in bits if b), curses.color_pair(DIM),
+        width=cols - TEXT - shift - 2)
+
+
+def draw(screen, rows, selected, note, frame, top, graphics, loaded=True):
+    screen.erase()
+    height, cols = screen.getmaxyx()
+    now = time.time()
+    working = sum(1 for r in rows if r.get("state") == "working")
+    waiting = sum(1 for r in rows if r.get("state") in ("blocked", "error"))
+    if not rows:  # a panel that just (re)started has no rows until its first refresh
+        put(screen, TOP, 2, "No sub-agents running" if loaded else "Loading…", curses.color_pair(DIM))
+    footer = height - 1
+    icons, highlight = [], None
+    for i in range(top, len(rows)):
+        y = TOP + (i - top) * CARD
+        if y + 2 > footer:
+            put(screen, footer - 1, 2, f"+{len(rows) - i} more (j/k)", curses.color_pair(DIM))
+            break
+        if i == selected:
+            if graphics:
+                highlight = (y, 2)
+            else:
+                put(screen, y, 0, "▌", curses.color_pair(ACCENT) | curses.A_BOLD)
+                put(screen, y + 1, 0, "▌", curses.color_pair(ACCENT) | curses.A_BOLD)
+        if rows[i].get("here"):  # shown below the panel
+            put(screen, y, 1, "▎", curses.color_pair(ACCENT) | curses.A_BOLD)
+            put(screen, y + 1, 1, "▎", curses.color_pair(ACCENT) | curses.A_BOLD)
+        draw_card(screen, y, rows[i], frame, now, graphics.icons if graphics else None)
+        if graphics and rows[i].get("kind") in graphics.icons:
+            icons.append((y, 2 + INDENT * rows[i].get("depth", 0), rows[i]["kind"]))  # four columns by two rows: square on a 1:2 cell
+    if note:
+        put(screen, footer, 2, note, curses.color_pair(ATTENTION) | curses.A_BOLD)
+    elif rows:
+        costs = [r["cost"] for r in rows if r.get("cost") is not None]
+        unknown = any(r.get("partial") or r.get("cost") is None for r in rows)
+        total = "Total " + ("~" if unknown else "") + f"${sum(costs):.2f}"
+        used = put(screen, footer, 2, total, curses.color_pair(DIM) | curses.A_BOLD)
+        if waiting:
+            used += put(screen, footer, 2 + used, f" · {waiting} need{'s' if waiting == 1 else ''} you",
+                        curses.color_pair(ATTENTION) | curses.A_BOLD)
+        elif working:
+            used += put(screen, footer, 2 + used, f" · {working} working", curses.color_pair(WORKING))
+        total += " " * (used - len(total))
+        hint = "↵ show · t tab · h hide · x stop"
+        if cols - len(hint) - 3 > len(total) + 4:
+            right(screen, footer, hint, curses.color_pair(DIM))
+    screen.refresh()
+    if graphics:
+        graphics.place((tuple(icons), highlight), cols - 2)
+
+
+def run_child(command, row, *extra):
+    out = subprocess.run([*kit_env.tool("rex-child"), command, row["block"], *extra], capture_output=True, text=True)
+    return "" if out.returncode == 0 else (out.stderr.strip().splitlines() or [f"{command} failed"])[-1]
+
+
+def show_child(row, parent):
+    """rex-child show, in-process; "" or the error to show in the footer."""
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):  # it prints the placement as JSON
+            CHILD.show_child(row["block"], parent)
+        return ""
+    except Gone:
+        return "that sub-agent is gone"
+    except (RuntimeError, OSError, ValueError) as error:
+        return (str(error).strip().splitlines() or ["show failed"])[-1]
+
+
+def outcome(future, failed):
+    """A worker's result; `failed` when it raised (the panel keeps running)."""
+    try:
+        return future.result()
+    except Exception:  # noqa: BLE001 - an unexpected error in one refresh or click must not close the panel
+        return failed
+
+
+def run(screen, parent, graphics):
+    curses.curs_set(0)
+    curses.use_default_colors()
+    many = curses.COLORS >= 256
+    for pair, color in ((WORKING, curses.COLOR_YELLOW), (ATTENTION, curses.COLOR_RED), (DONE, curses.COLOR_GREEN),
+                        (DIM, 245 if many else curses.COLOR_WHITE), (ACCENT, 75 if many else curses.COLOR_BLUE)):
+        curses.init_pair(pair, color, -1)
+    for kind, pair in ICON_PAIRS.items():
+        curses.init_pair(pair, SYMBOLS[kind][1] if many else curses.COLOR_WHITE, -1)
+    curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED)
+    curses.mouseinterval(0)
+    screen.timeout(100)
+    # Refreshes and clicks run on worker threads so the panel never waits on the server: a click moves the highlight
+    # and the "below" mark at once. `epoch` counts actions, so a refresh that began before one doesn't undo its marks.
+    loads, actions = ThreadPoolExecutor(1), ThreadPoolExecutor(1)
+    loading, acting, epoch, loaded = None, [], 0, False
+    rows, selected, top, note, next_refresh, frame, confirm = [], 0, 0, "", 0.0, 0, None
+    resized = None  # when the last resize came, until the settle resend
+
+    def act(work, *args):
+        nonlocal epoch
+        epoch += 1
+        acting.append(actions.submit(work, *args))
+
+    while True:
+        if loading is None and not acting and time.monotonic() >= next_refresh:
+            if code_version() != STARTED_VERSION:
+                return True
+            loading = (loads.submit(load, parent), epoch)
+        if loading and loading[0].done():
+            (future, started), loading = loading, None
+            fresh, next_refresh = outcome(future, None), time.monotonic() + REFRESH
+            if fresh == "gone":
+                return False
+            if fresh == "slotted":
+                close_self(parent)
+                return False
+            if started != epoch:  # began before an action: its rows may undo the action's marks
+                next_refresh = 0.0
+            elif isinstance(fresh, list):
+                loaded = True
+                rows = [dict(row, here=row.get("slot") == parent) for row in fresh]
+                selected = min(selected, max(len(rows) - 1, 0))
+                if graphics:
+                    graphics.resend()
+        if graphics and resized is not None and time.monotonic() - resized >= RESIZE_SETTLE:
+            graphics.resend()  # again once the drag stops: the app can drop images after the last resize event
+            resized = None
+        for future in [f for f in acting if f.done()]:
+            acting.remove(future)
+            note = outcome(future, "failed") or note
+            epoch += 1
+            next_refresh = 0.0
+        height, _ = screen.getmaxyx()
+        visible = max((height - 1 - TOP) // CARD, 1)
+        top = max(min(top, selected), selected - visible + 1, 0)
+        frame += 1
+        if confirm is not None:
+            note = f"Stop {confirm.get('label')}? y / n"
+        draw(screen, rows, selected, note, frame, top, graphics, loaded)
+        key = screen.getch()
+        if key == -1:
+            continue
+        if confirm is not None:
+            if key in (ord("y"), ord("Y")):
+                act(run_child, "stop", confirm)
+            confirm, note = None, ""
+            continue
+        chosen = None
+        if key in (curses.KEY_DOWN, ord("j")):
+            selected, note = min(selected + 1, max(len(rows) - 1, 0)), ""
+        elif key in (curses.KEY_UP, ord("k")):
+            selected, note = max(selected - 1, 0), ""
+        elif key in (curses.KEY_ENTER, 10, 13) and rows:
+            chosen = rows[selected]
+        elif key == ord("x") and rows:
+            confirm = rows[selected]
+        elif key == ord("t") and rows:
+            note = ""
+            act(run_child, "open", rows[selected])
+        elif key in (ord("h"), 27):
+            here = next((row for row in rows if row.get("here")), None)
+            if here:
+                note, here["here"] = "", False
+                act(run_child, "hide", here)
+        elif key == curses.KEY_MOUSE:
+            try:
+                _, _, y, _, state = curses.getmouse()
+            except curses.error:
+                continue
+            index = top + (y - TOP) // CARD
+            if y >= TOP and (y - TOP) % CARD < CARD - 1 and 0 <= index < len(rows) \
+                    and state & (curses.BUTTON1_CLICKED | curses.BUTTON1_RELEASED):
+                selected, chosen = index, rows[index]
+        elif key == curses.KEY_RESIZE and graphics:
+            graphics.resend()  # re-placing alone isn't enough: the resized pane has lost the images, not just placements
+            resized = time.monotonic()
+        if chosen:
+            note = ""
+            for row in rows:  # marked at once; the refresh after the show confirms it
+                row["here"] = row is chosen
+            act(show_child, chosen, parent)
+
+
+def code_version():
+    paths = [os.path.abspath(__file__), os.path.join(BIN, "rex-children"), os.path.join(BIN, "rex-child")]
+    lib = os.path.join(os.path.dirname(BIN), "lib")
+    paths += [os.path.join(lib, name) for name in sorted(os.listdir(lib))] if os.path.isdir(lib) else []
+    paths += [os.path.join(ICONS, name) for name in sorted(os.listdir(ICONS))] if os.path.isdir(ICONS) else []
+    stamps = []
+    for path in paths:
+        try:
+            stamps.append(os.stat(path).st_mtime_ns)
+        except OSError:
+            stamps.append(0)
+    return tuple(stamps)
+
+
+STARTED_VERSION = code_version()
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) != 1 or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if args and args[0] in ("-h", "--help") else 2)
+    os.environ.setdefault("ESCDELAY", "25")
+    supported, cell, dark = probe_graphics()
+    graphics = None
+    if supported:
+        try:
+            graphics = Graphics(cell, dark)
+        except OSError:
+            graphics = None
+    try:
+        reload = curses.wrapper(run, args[0], graphics)
+    finally:
+        if graphics:
+            graphics.clear()
+    if reload:  # the panel's code or icons changed: restart so open panels pick it up
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *args])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

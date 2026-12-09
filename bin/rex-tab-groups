@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Tab groups inside a Rex session: a name and a color dot, shown as a prefix on the tab's title.
+
+usage: rex-tab-groups list <session>
+       rex-tab-groups get <window>
+       rex-tab-groups assign <session> <window> <name> <color> <base> <auto>
+       rex-tab-groups unassign <window>
+
+State: <state>/tab-groups.json
+  {"groups": {session: [{name, color}]}, "tabs": {window: {session, name, color, base, auto}}}
+`base` is the tab's title without the group prefix. `auto` is true when the tab had no label of its own (Rex showed
+the program's title), so removing the group clears the label and the program's title shows again.
+
+list      the session's groups, newest last (JSON).
+get       the window's group record, or {} (JSON).
+assign    puts the window in the group (creating the group in the session if new) and prints the label to set.
+unassign  forgets the window's group and prints its record (JSON, {} when it had none).
+"""
+import json
+import os
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import kit_settings
+
+STATE = os.path.join(kit_settings.state_dir(), "tab-groups.json")
+SEPARATOR = " · "
+MAX_LABEL = 128
+
+
+def load():
+    try:
+        with open(STATE) as handle:
+            state = json.load(handle)
+    except FileNotFoundError:
+        state = {}
+    state.setdefault("groups", {})
+    state.setdefault("tabs", {})
+    return state
+
+
+def save(state):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(STATE), prefix=".tab-groups.")
+    with os.fdopen(fd, "w") as handle:
+        json.dump(state, handle, indent=1, ensure_ascii=False)
+    os.replace(temp, STATE)
+
+
+def label_for(name, color, base):
+    return (color + " " + name + SEPARATOR + base)[:MAX_LABEL]
+
+
+def assign(state, session, window, name, color, base, auto):
+    groups = state["groups"].setdefault(session, [])
+    existing = next((group for group in groups if group["name"] == name), None)
+    if existing:
+        existing["color"] = color
+    else:
+        groups.append({"name": name, "color": color})
+    state["tabs"][window] = {"session": session, "name": name, "color": color, "base": base, "auto": auto}
+    save(state)
+    return label_for(name, color, base)
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if len(argv) >= 2 else 2
+    command, args = argv[1], argv[2:]
+    state = load()
+    if command == "list" and len(args) == 1:
+        print(json.dumps(state["groups"].get(args[0], []), ensure_ascii=False))
+    elif command == "get" and len(args) == 1:
+        print(json.dumps(state["tabs"].get(args[0], {}), ensure_ascii=False))
+    elif command == "assign" and len(args) == 6:
+        session, window, name, color, base = args[:5]
+        name = name.strip()
+        if not name:
+            print("give a group name", file=sys.stderr)
+            return 2
+        print(assign(state, session, window, name, color, base, args[5] == "1"))
+    elif command == "unassign" and len(args) == 1:
+        record = state["tabs"].pop(args[0], {})
+        if record:
+            save(state)
+        print(json.dumps(record, ensure_ascii=False))
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

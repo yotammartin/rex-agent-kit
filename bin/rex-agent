@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""usage: rex-agent claude|codex|gemini|copilot [args...]
+       rex-agent --which <kind>      print the agent's executable, or exit 1 saying it is missing
+       rex-agent <kind> --launch-file <path>   the args come from a private one-shot file (rex-spawn uses this, so
+                                     a flag that carries a credential never shows on a command line)
+
+Starts an agent the way the kit's tabs and rex-spawn do: the agent keeps its own account, config and approval mode.
+What the launcher adds:
+  every kind  the default model and effort from the kit's settings (`agents.<kind>`), unless you pass your own flag or
+              resume a conversation. An empty value leaves the agent's own default.
+  claude      a new session gets --session-id <uuid>, so Agent History and rex-context can find it.
+  codex       --no-daemon, so Codex's shell commands run inside this terminal and see $REX_BLOCK.
+  gemini      runs agy with a status line that reports the context size (and, per invocation only, the Gemini API
+              provider when GEMINI_API_KEY is set). A trailing prompt becomes -i.
+  copilot     runs the GitHub Copilot CLI. A trailing prompt becomes -i. Not recorded for Agent History.
+A credential comes from the agent's usual environment variable. When it is unset and settings name a Keychain item
+(`credentials.keychain.<kind>`), the item is read into that variable for this process only.
+In a Rex terminal each launch and the conversation it settles on are recorded in <state>/launches.jsonl under $REX_BLOCK.
+Example: rex-agent claude --model haiku "say hi"
+"""
+import json, os, re, shlex, sqlite3, subprocess, sys, time, uuid
+from contextlib import closing
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import kit_env, kit_settings
+from rex_agents import BLOCK_ID, STATE, record_launch, safe_name, state_lock, take_launch_args, write_json
+
+SESSION_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", re.I)
+# The variables each agent reads its credential from, highest priority first. Copilot CLI takes the first of these three
+# that is set; a Keychain item fills the first.
+CREDENTIAL_VARIABLES = {"claude": ("ANTHROPIC_API_KEY",), "codex": ("OPENAI_API_KEY",), "gemini": ("GEMINI_API_KEY",),
+                        "copilot": ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")}
+INFO_FLAGS = (["--help"], ["-h"], ["--version"], ["-v"])
+# Flags whose value is the next word, so a word after one isn't taken for the prompt (or, for Codex, for the subcommand).
+VALUE_FLAGS = {
+    "gemini": ("--model", "--effort", "--conversation", "--resume", "-r", "--mode", "--add-dir", "--agent", "--project",
+               "--settings", "--log-file", "-i", "--prompt-interactive", "-p", "--prompt", "--print", "--output-format",
+               "--input-format", "--json-schema", "--print-timeout"),
+    "copilot": ("--model", "--reasoning-effort", "--effort", "--mode", "--agent", "-n", "--name", "-r", "--resume", "-C",
+                "--add-dir", "--allow-tool", "--deny-tool", "--context", "--auto-tier", "-i", "--interactive", "-p",
+                "--prompt", "--output-format", "--session-id", "--log-dir", "--log-level", "--attachment",
+                "--additional-mcp-config", "--stream"),
+    "codex": ("-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env", "--env", "-i", "--image",
+              "-m", "--model", "--local-provider", "-p", "--profile", "-s", "--sandbox", "-C", "--cd", "--add-dir",
+              "-a", "--ask-for-approval"),
+}
+EFFORT_FLAGS = {"claude": ("--effort",), "gemini": ("--effort",), "copilot": ("--reasoning-effort", "--effort")}
+
+
+def codex_database(folder, name):
+    versions = [(int(match[1]), path) for path in folder.glob(f"{name}_*.sqlite")
+                if (match := re.fullmatch(rf"{name}_(\d+)\.sqlite", path.name))]
+    return max(versions)[1] if versions else None
+
+
+def codex_thread(folder, pid, started):
+    """Resolve a user thread from this Codex process's logs, never from another process's cwd."""
+    logs, state = (codex_database(folder, name) for name in ("logs", "state"))
+    if logs is None or state is None:
+        return None
+    try:
+        with closing(sqlite3.connect(logs.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+            conn.execute("ATTACH DATABASE ? AS state", (state.as_uri() + "?mode=ro",))
+            row = conn.execute("""
+                SELECT logs.thread_id FROM logs JOIN state.threads ON threads.id = logs.thread_id
+                WHERE logs.ts >= ? AND logs.process_uuid GLOB ? AND threads.thread_source = 'user'
+                ORDER BY logs.ts DESC, logs.ts_nanos DESC, logs.id DESC LIMIT 1
+            """, (started, f"pid:{pid}:*")).fetchone()
+            return row[0] if row else None
+    except sqlite3.Error:
+        return None
+
+
+def watch_codex(block, pid, resumed):
+    started = int(time.time())
+    folder = Path(os.environ.get("CODEX_SQLITE_HOME") or os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+    previous = resumed
+    while os.getppid() == pid:
+        time.sleep(3)
+        if os.getppid() != pid:
+            break
+        conversation = codex_thread(folder, pid, started)
+        if conversation and conversation != previous:
+            record_launch(block, "codex", conversation, pid=pid)
+            previous = conversation
+
+
+def gemini_settings(provider_is_api_key):
+    # Per invocation only (agy --settings, never saved). It carries no permissions, so agy keeps the user's own.
+    command = " ".join(shlex.quote(part) for part in (sys.executable, os.path.realpath(__file__), "--agy-statusline"))
+    settings = {"statusLine": {"type": "command", "command": command, "stack_with_default": True}}
+    if provider_is_api_key:
+        settings["modelProvider"] = "gemini"
+    return json.dumps(settings)
+
+
+def gemini_statusline(block):
+    # agy runs this on every state change; what it prints is added under agy's default status line, which has no
+    # context item.
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return
+    import agent_usage
+    print(agent_usage.agy_statusline_text(payload), flush=True)
+    if not block or not isinstance(payload, dict) or not isinstance(payload.get("conversation_id"), str):
+        return
+    conversation = payload["conversation_id"]
+    # The latest model and token totals, for the sub-agents panel's cost estimate (lib/agent_details.py).
+    write_json(os.path.join(STATE, "agy", safe_name(block) + ".status.json"),
+               {"model": payload.get("model"), "context_window": payload.get("context_window")})
+    cache = os.path.join(STATE, "agy", safe_name(block) + ".json")
+    launch = os.environ.get("REX_AGY_LAUNCH")
+    with state_lock(cache):
+        try:
+            with open(cache) as f:
+                previous = json.load(f)
+        except (OSError, ValueError):
+            previous = None
+        current = [launch, conversation]
+        if conversation and current != previous:
+            record_launch(block, "gemini", conversation, pid=int(launch) if launch and launch.isdecimal() else None)
+            write_json(cache, current)
+
+
+def claude_session(args):
+    # The new-session id is chosen here so it can be recorded before Claude writes anything.
+    normalized = []
+    for arg in args:
+        if arg.startswith(("--resume=", "--session-id=")):
+            normalized.extend(arg.split("=", 1))
+        else:
+            normalized.append(arg)
+    for i, flag in enumerate(normalized):
+        if flag in ("--resume", "-r", "--session-id"):
+            value = normalized[i + 1] if i + 1 < len(normalized) else ""
+            return normalized, value if SESSION_ID.fullmatch(value) else None
+    if "--continue" in normalized or "-c" in normalized:
+        return args, None
+    session = str(uuid.uuid4())
+    return ["--session-id", session, *args], session
+
+
+def has_flag(args, *names):
+    return any(arg in names or arg.startswith(tuple(name + "=" for name in names)) for arg in args)
+
+
+def codex_resume_at(args):
+    """The index of Codex's `resume` subcommand: the first word that is neither an option nor an option's value, when
+    it is `resume` (global options may come before it, as in `-C /tmp resume --last`). Words after `--` are literal."""
+    at = 0
+    while at < len(args):
+        if args[at] == "--":
+            return None
+        if args[at] in VALUE_FLAGS["codex"]:
+            at += 2
+        elif args[at].startswith("-"):
+            at += 1
+        else:
+            return at if args[at] == "resume" else None
+    return None
+
+
+def is_resume(kind, args):
+    if kind == "codex":
+        return codex_resume_at(args) is not None
+    return has_flag(args, "--resume", "-r", "--continue", "-c", "--conversation")
+
+
+def prompt_as_interactive(kind, args):
+    # agy and Copilot take an initial prompt only through -i; a trailing positional argument becomes that prompt.
+    if args and not args[-1].startswith("-") and (len(args) == 1 or args[-2] not in VALUE_FLAGS[kind]):
+        return [*args[:-1], "-i", args[-1]]
+    return args
+
+
+def with_defaults(kind, args, model, effort):
+    """Leading flags for the configured model and effort, unless `args` already choose or resume a conversation."""
+    if is_resume(kind, args):
+        return args
+    model_flags = {"claude": "--model", "codex": "-m", "gemini": "--model", "copilot": "--model"}
+    leading = []
+    if model and not has_flag(args, model_flags[kind], "--model"):
+        leading += [model_flags[kind], model]
+    if effort:
+        if kind == "codex":
+            if not any("model_reasoning_effort=" in arg for arg in args):
+                leading += ["-c", f"model_reasoning_effort={effort}"]
+        else:
+            names = EFFORT_FLAGS[kind]
+            if not has_flag(args, *names):
+                leading += [names[0], effort]
+    return [*leading, *args]
+
+
+def load_keychain_credential(kind, item):
+    variables = CREDENTIAL_VARIABLES[kind]
+    if not item or any(os.environ.get(variable) for variable in variables):
+        return
+    found = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", item, "-w"], capture_output=True, text=True)
+    if found.returncode != 0:
+        sys.exit(f"rex-agent: no Keychain item {item!r} for {variables[0]}; add a password item with that name in "
+                 f"Keychain Access (login keychain, account: your user name), or export {' or '.join(variables)}")
+    os.environ[variables[0]] = found.stdout.strip()
+
+
+def build_command(kind, args, settings, block):
+    """(argv, env, session) for the agent: `args` with defaults, session ids and the prompt flag applied."""
+    env = dict(os.environ)
+    resolved = kit_env.agent_binary(kind, env)
+    chosen = settings["agents"][kind]
+    session = None
+    if args in INFO_FLAGS:
+        return [resolved, *args], env, None
+    at = codex_resume_at(args) if kind == "codex" else None
+    if kind == "codex":
+        args = [*[a for a in args[:at] if a != "--no-daemon"], "resume", "--no-daemon",
+                *[a for a in args[at + 1:] if a != "--no-daemon"]] if at is not None else (
+            args if "--no-daemon" in args else ["--no-daemon", *args])
+    args = with_defaults(kind, args, chosen["model"], chosen["effort"])
+    if kind == "claude":
+        args, session = claude_session(args)
+    elif kind == "codex":
+        session = next((arg for arg in args if SESSION_ID.fullmatch(arg)), None) if at is not None else None
+    elif kind == "gemini":
+        args = ["--settings", gemini_settings(bool(env.get("GEMINI_API_KEY"))), *prompt_as_interactive(kind, args)]
+        env["REX_AGY_LAUNCH"] = str(os.getpid())
+    else:
+        args = prompt_as_interactive(kind, args)
+    return [resolved, *args], env, session
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if args else 2)
+    block = os.environ.get("REX_BLOCK", "")
+    if not BLOCK_ID.fullmatch(block):
+        block = ""
+    if args == ["--agy-statusline"]:
+        return gemini_statusline(block)
+    if args[0] == "--which" and len(args) == 2:
+        print(kit_env.agent_binary(args[1]))
+        return
+    kind, rest = args[0], args[1:]
+    if kind not in CREDENTIAL_VARIABLES:
+        sys.exit(f"rex-agent: unknown agent {kind!r} (claude, codex, gemini or copilot)")
+    if rest[:1] == ["--launch-file"] and len(rest) == 2:
+        rest = take_launch_args(rest[1])
+    settings = kit_settings.load()
+    load_keychain_credential(kind, settings["credentials"]["keychain"][kind])
+    argv, env, session = build_command(kind, rest, settings, block)
+    if block and kind != "copilot" and rest not in INFO_FLAGS:
+        pid = os.getpid()
+        record_launch(block, kind, session, pid=pid)
+        if kind == "codex" and os.fork() == 0:
+            try:
+                os.setsid()
+                with open(os.devnull, "r+") as null:
+                    for fd in (0, 1, 2):
+                        os.dup2(null.fileno(), fd)
+                watch_codex(block, pid, session)
+            finally:
+                os._exit(0)
+    os.execve(argv[0], [os.path.basename(argv[0]), *argv[1:]], env)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except kit_env.MissingExecutable as error:
+        sys.exit(f"rex-agent: {error}")
+    except (OSError, ValueError) as error:
+        sys.exit(f"rex-agent: {error}")

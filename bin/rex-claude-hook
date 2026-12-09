@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""usage: rex-claude-hook --stop | --session-start    (Claude Code hooks; `rex-agent-kit install` adds them to ~/.claude/settings.json)
+
+--session-start: in a Rex terminal, records the conversation Claude runs (on start, --resume and /resume) in
+the kit's launches.jsonl keyed by $REX_BLOCK, for Agent History and rex-context.
+--stop:
+
+In a Rex terminal, Claude Code ends a turn that left a background shell running still reporting `working`
+("1 shell still running"), so Rex's tab spinner and the Activity list keep showing it busy. After each turn this hook
+waits (detached, up to 20 s) for that report and then reports `idle` on Claude's behalf over OSC 7501, keeping the msg:
+"waiting: 1 shell still running". Claude's next report (a new turn, or the shell finishing) replaces it.
+Outside Rex it does nothing, and so does it while the settings' `features.claude_hooks` is false (it defaults to true:
+installing the hooks is the opt-in, and false pauses them).
+"""
+import base64, json, os, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import kit_settings
+from rex_agents import BLOCK_ID, SHELLS_RUNNING, record_launch, root_status
+
+
+def controlling_tty():
+    # The hook runs under Claude (through a shell), so the nearest ancestor with a tty is Claude's terminal.
+    pid = os.getpid()
+    for _ in range(6):
+        out = subprocess.run(["ps", "-o", "ppid=,tty=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+        if len(out) < 2:
+            return None
+        if out[1] not in ("?", "??"):
+            return "/dev/" + out[1]
+        pid = int(out[0])
+    return None
+
+
+def turn_idle(block, tty):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        try:
+            status = root_status(block)
+        except (RuntimeError, ValueError):
+            return
+        if status.get("app") != "claude-code" or status.get("state") != "working":
+            return  # idle, blocked or done: Claude already says the turn ended
+        msg = status.get("msg") or ""
+        if SHELLS_RUNNING.match(msg):
+            text = base64.b64encode(f"waiting: {msg}".encode()).decode()
+            with open(tty, "w") as f:
+                f.write(f"\033]7501;state=idle:app=claude-code:msg={text}\007")
+            return
+
+
+def session_start(block):
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return
+    session = payload.get("session_id") if isinstance(payload, dict) else None
+    if isinstance(session, str) and session:
+        record_launch(block, "claude", session)
+
+
+def main():
+    if sys.argv[1:] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+    block = os.environ.get("REX_BLOCK", "")
+    if not BLOCK_ID.fullmatch(block):
+        return
+    if not kit_settings.load()["features"]["claude_hooks"]:
+        if not sys.stdin.isatty():
+            sys.stdin.read()  # Claude writes the hook's payload to a pipe; leave none unread
+        return
+    if len(sys.argv) == 4 and sys.argv[1] == "--turn-idle":
+        if sys.argv[2] == block:
+            return turn_idle(block, sys.argv[3])
+        return
+    if sys.argv[1:] == ["--session-start"]:
+        return session_start(block)
+    if sys.argv[1:] != ["--stop"]:
+        sys.exit("usage: rex-claude-hook --stop | --session-start")
+    sys.stdin.read()
+    tty = controlling_tty()
+    if tty:  # detached: Claude waits for the hook's output to close
+        subprocess.Popen([os.path.realpath(__file__), "--turn-idle", block, tty], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    main()

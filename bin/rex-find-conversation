@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""usage: rex-find-conversation <conversation id>
+
+Prints {"session_id", "window_id", "block_id"} as JSON for the Rex pane running this conversation, or nothing.
+window_id is null for a sub-agent running in the background (`rex-child open` shows it).
+Uses launch and SessionStart records so an in-app resume that changes the conversation is picked up.
+"""
+import json, os, re, subprocess, sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from rex_agents import BLOCK_ID, LAUNCHES, Gone, agent_processes, process_status, rex
+
+
+def recent_launches():
+    recent = {}
+    try:
+        with open(LAUNCHES, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                block = row.get("terminal") if isinstance(row, dict) else None
+                if isinstance(block, str) and BLOCK_ID.fullmatch(block):
+                    recent[block] = row
+    except FileNotFoundError:
+        pass
+    return recent
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) == 2 else 2)
+    conversation = sys.argv[1]
+    by_pid = {}
+    launches = recent_launches()
+    for session in json.loads(rex("session", "ls", "--json")).get("sessions") or []:
+        try:
+            blocks = json.loads(rex("block", "ls", "-s", session["session_id"], "--json")).get("blocks") or []
+        except Gone:
+            continue
+        for block in blocks:
+            # detached blocks are sub-agents running in the background (rex-spawn); their window_id is null
+            if block.get("placement") not in ("placed", "detached") or block.get("creator_name") != "com.superlogical.terminal":
+                continue
+            block_id = block["block_id"]
+            try:
+                agents = list(agent_processes(process_status(block_id)))
+            except Gone:
+                continue
+            if not agents:
+                continue
+            location = {"session_id": session["session_id"], "window_id": block.get("window_id"), "block_id": block_id}
+            launch = launches.get(block_id, {})
+            if launch.get("session") and any(
+                launch.get("kind") == kind and launch.get("pid") in (None, proc["pid"]) for kind, proc in agents
+            ):
+                if launch["session"] == conversation:
+                    print(json.dumps(location))
+                    return
+                continue
+            for kind, proc in agents:
+                by_pid[str(proc["pid"])] = (kind, location)
+    if not by_pid:
+        return
+    ps = subprocess.run(["ps", "-ww", "-o", "pid=,args=", "-p", ",".join(by_pid)], capture_output=True, text=True).stdout
+    resume = {"claude": r"--(?:session-id|resume)|-r", "codex": r"resume", "gemini": r"--(?:conversation|resume)|-r"}
+    for line in ps.splitlines():
+        fields = line.split(maxsplit=1)
+        if len(fields) != 2 or fields[0] not in by_pid:
+            continue
+        pid, command = fields
+        kind, location = by_pid[pid]
+        if re.search(rf"\s(?:{resume[kind]})(?:=|\s+){re.escape(conversation)}(?:\s|$)", command):
+            print(json.dumps(location))
+            return
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError) as error:
+        sys.exit(f"rex-find-conversation: {error}")

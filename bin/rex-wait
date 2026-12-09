@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""usage: rex-wait [--next] <block> [timeout-seconds | --timeout SECONDS]
+
+Blocks until an agent in a Rex block stops, then prints one line and exits:
+  <block> done (claude-code, turn 1)            its turn ended (idle/done)
+  <block> blocked (codex, permission: <msg>)    it needs someone (blocked/error, with kind and msg); exits 0
+  <block> gone (exit 0)                         its program exited or the block closed; exits 3
+  <block> timeout (working)                     timeout-seconds passed first; exits 1
+
+The state is the block's OSC 7501 root record (`rex block call -b B program_status`). Claude Code, Codex and agy end a
+turn with `done`; a Claude turn that leaves a background shell running ends `working` ("1 shell still running") and
+counts as ended too (shown as idle). Without --next it returns at once if the agent is blocked or a turn has already
+ended (state done, or the turn tracker rex-spawn starts has counted one), and otherwise waits for the first turn to
+end: the idle an agent reports on startup doesn't count. --next counts only what happens after now: a turn that ends,
+or a new prompt (one already on screen when it starts doesn't count, so a loop over --next reports each prompt once).
+Use it right after rex-send.
+Startup modals that report no status (Codex's "Hooks need review" and folder trust) are read off the screen and
+print as `blocked (codex, permission: Hooks need review)`; Claude's and agy's folder trust report blocked themselves.
+A block with no status (a plain program) is waited on until it exits.
+To watch several children at once, use rex-watch: waiting on them one by one misses the others.
+"""
+import math, os, select, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from rex_agents import (Gone, NEEDS_SOMEONE, agent_status, blocked_signature, describe, block_event, now_ms,
+                        process_status, read_turns, resolve_block, root_status, start_events, state_lock, turn_ended,
+                        turns_path, write_json)
+
+POLL = 5  # seconds between status reads while no event arrives (a fallback if the event stream misses one)
+
+
+def line(block, record, turn=None, state=None):
+    parts = describe(record)
+    if turn:
+        parts.insert(1, f"turn {turn}")
+    state = state or record.get("state") or "no-status"
+    if state == "working":  # Claude's background-shell turn end
+        state = "idle"
+    return f"{block} {state} ({', '.join(parts)})"
+
+
+def gone(block, payload=None):
+    code = (payload or {}).get("exit_code", (payload or {}).get("status"))
+    print(f"{block} gone ({'exit ' + str(code) if code is not None else 'closed'})")
+    sys.exit(3)
+
+
+def went_idle(record, previous, active):
+    """An agent that goes idle after working ended its turn without `done`: a declined prompt or an interrupt leaves agy
+    (and Claude after Esc) idle. The idle an agent reports on startup, before any work, doesn't count."""
+    return record.get("state") == "idle" and previous.get("state") != "idle" and active
+
+
+def tracked_turn(block, after):
+    """The tracker's turn count once it is above `after` (it sees the same event a moment later), else None."""
+    for _ in range(10):
+        data = read_turns(block)
+        if not data:
+            return None
+        if data["turn"] > after:
+            return data["turn"]
+        time.sleep(0.1)
+    return None
+
+
+def snapshot(block, screen=True):
+    """The root record; with screen, a startup modal on screen (Codex's hook review...) reads as blocked."""
+    process = process_status(block)
+    if process.get("last_exit") is not None:
+        gone(block, process["last_exit"])
+    return agent_status(block, screen) if screen else root_status(block)
+
+
+def stop_events(proc):
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+    proc.stdout.close()
+
+
+def follow(block, proc, on_record, deadline=None, screen=True):
+    """Feeds each new root record (from events, or a status read every POLL seconds) to on_record until it returns
+    True. Exits 3 when the block's program exits or the block closes; returns False on the deadline. With screen, a
+    startup modal (Codex's startup/hooks sub-record, or a known modal on screen) turns a record without
+    blocked/error/activity into a blocked one (agent_status)."""
+    pending = b""
+    next_poll = time.monotonic() + POLL
+    while True:
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            return False
+        if now >= next_poll:
+            if on_record(snapshot(block, screen)):
+                return True
+            next_poll = time.monotonic() + POLL
+            continue
+        until = min(deadline, next_poll) if deadline is not None else next_poll
+        ready, _, _ = select.select([proc.stdout], [], [], until - now)
+        if not ready:
+            continue
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        if not chunk:  # the stream ended (server restart, lost connection): check the status, then reconnect
+            if on_record(snapshot(block, screen)):
+                return True
+            stop_events(proc)
+            proc, pending = start_events(block), b""
+            continue
+        *lines, pending = (pending + chunk).split(b"\n")
+        for raw in lines:
+            event = block_event(raw, block)
+            if not event:
+                continue
+            name, payload = event
+            if name in ("block_closed", "child_exited"):
+                gone(block, payload)
+            if name in ("program_status_changed", "program_status_removed") and payload.get("id") and screen:
+                next_poll = time.monotonic()  # a sub-record (Codex's startup/hooks): read the whole status now
+            elif name in ("program_status_changed", "program_status_removed") and not payload.get("id"):
+                record = (payload.get("record") or {}) if name == "program_status_changed" else {}
+                if screen and record.get("state") in (None, "", "idle"):
+                    record = agent_status(block)  # may still wait on a startup modal (sub-record or screen)
+                if on_record(record):
+                    return True
+
+
+def track(block):
+    """`rex-wait --track <block>`: runs detached for each rex-spawn child, counting its turns in a state file so a
+    later rex-wait knows a turn has ended even after the agent's `done` was cleared. Exits when the block is gone."""
+    path = turns_path(block)
+    try:
+        with state_lock(path, blocking=False):
+            track_locked(block, path)
+    except (BlockingIOError, Gone, SystemExit):
+        return
+
+
+def track_locked(block, path):
+    proc = start_events(block)
+    state = None
+    previous = {}
+    active = False  # seen working or blocked since the last turn end
+
+    def on_record(record):
+        nonlocal previous, active
+        active = active or record.get("state") in ("working", "blocked", "error")
+        if (turn_ended(record) and not turn_ended(previous)) or went_idle(record, previous, active):
+            state.update(turn=state["turn"] + 1, updated=now_ms())
+            write_json(path, state)
+            active = False
+        previous = record
+        return False
+
+    try:
+        previous = snapshot(block, screen=False)
+        state = {"block": block, "pid": os.getpid(), "turn": int(turn_ended(previous)), "updated": now_ms()}
+        write_json(path, state)
+        follow(block, proc, on_record, screen=False)
+    finally:
+        stop_events(proc)
+        if state is not None:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if args else 2)
+    if args[0] == "--track" and len(args) == 2:
+        return track(args[1])
+    since_now = "--next" in args
+    args = [a for a in args if a != "--next"]
+    if "--timeout" in args:  # the same as a trailing number of seconds
+        at = args.index("--timeout")
+        args[at:at + 2] = args[at + 1:at + 2]
+        if len(args) < 2 or at != len(args) - 1:
+            sys.exit("rex-wait: --timeout needs a number of seconds")
+    if not 1 <= len(args) <= 2:
+        sys.exit("usage: rex-wait [--next] <block> [timeout-seconds | --timeout SECONDS]")
+    try:
+        block = resolve_block(args[0])
+    except Gone:
+        gone(args[0])
+    deadline = None
+    if len(args) == 2:
+        try:
+            timeout = float(args[1])
+        except ValueError:
+            timeout = -1
+        if not math.isfinite(timeout) or timeout < 0:
+            sys.exit("rex-wait: timeout must be a finite, nonnegative number of seconds")
+        deadline = time.monotonic() + timeout
+
+    proc = start_events(block)
+    try:
+        wait_for_stop(block, proc, since_now, deadline)
+    except Gone:
+        gone(block)
+    finally:
+        stop_events(proc)
+
+
+def wait_for_stop(block, proc, since_now, deadline):
+    current = snapshot(block)
+    tracked = read_turns(block)
+    baseline = tracked["turn"] if tracked else 0
+    if current.get("state") in NEEDS_SOMEONE and not since_now:
+        print(line(block, current))
+        return
+    if not since_now:
+        if turn_ended(current) or (baseline > 0 and current.get("state") == "idle"):
+            print(line(block, current, baseline or None))
+            return
+    previous = [current]
+    result = []
+    active = [current.get("state") in ("working", "blocked", "error")]
+
+    def on_record(record):
+        active[0] = active[0] or record.get("state") in ("working", "blocked", "error")
+        ended = (turn_ended(record) and not turn_ended(previous[0])) or went_idle(record, previous[0], active[0])
+        changed_to_needs = (record.get("state") in NEEDS_SOMEONE
+                            and blocked_signature(record) != blocked_signature(previous[0]))
+        previous[0] = record
+        if ended or changed_to_needs:
+            result.append((record, ended))
+            return True
+        return False
+
+    if follow(block, proc, on_record, deadline):
+        record, ended = result[0]
+        turn = tracked_turn(block, baseline) if ended else None
+        print(line(block, record, turn))
+        return
+    print(f"{block} timeout ({previous[0].get('state') or 'no status'})")
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (RuntimeError, OSError, ValueError) as error:
+        sys.exit(f"rex-wait: {error}")

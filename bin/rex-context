@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""usage: rex-context [--json] <block>
+
+Prints an agent's current context size, read from the agent's own files:
+  fixer [3c62d1] gemini · Gemini 4 Neon (High) · context 312k / 1.0M (30%) · as of 21:42
+<block> is a block ID, a label or a reference ("fixer [3c62d1]"). Claude, Codex and Gemini (agy) agents started by
+rex-agent (or whose Claude SessionStart hook is installed). Only the main conversation counts: a Claude agent's
+subagents have contexts of their own.
+--json prints {"tab", "terminal", "kind", "model", "effort", "context_tokens", "context_window", "percent",
+"as_of", "conversation", "source"}; the numbers are null before the agent's first model call.
+Exit 0 when found (also before the first call), 1 when the block or its agent is unknown.
+"""
+import json, os, re, sqlite3, sys, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import agent_usage
+import rex_agents
+
+BLOCK_ID = re.compile(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def resolve(target):
+    """(block ID, reference). A closed block's full ID still resolves, from its launch record."""
+    try:
+        block = rex_agents.resolve_block(target)
+        return block, rex_agents.reference(block)
+    except (RuntimeError, ValueError):
+        match = BLOCK_ID.search(target)
+        if match:
+            return match.group(0), f"closed [{match.group(0)[-6:]}]"
+    sys.exit(f"rex-context: no Rex block {target!r}")
+
+
+def when(seconds):
+    if not seconds:
+        return None
+    local = time.localtime(seconds)
+    return time.strftime("%H:%M" if local[:3] == time.localtime()[:3] else "%b %-d %H:%M", local)
+
+
+def main():
+    args = sys.argv[1:]
+    as_json = "--json" in args
+    args = [a for a in args if a != "--json"]
+    if len(args) != 1 or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if args[:1] in (["-h"], ["--help"]) else 2)
+    terminal, tab = resolve(args[0])
+    kind, conversation = agent_usage.latest_launch(terminal)
+    if not kind:
+        sys.exit(f"rex-context: {tab}: no agent launch recorded (start it with rex-agent, a kit tab or rex-spawn)")
+    try:
+        found = agent_usage.read_context(kind, conversation)
+    except (OSError, sqlite3.Error) as error:
+        sys.exit(f"rex-context: {tab}: can't read {kind} usage: {error}")
+    tokens, window = found.get("tokens"), found.get("window")
+    row = {"tab": tab, "terminal": terminal, "kind": kind, "model": found.get("model"), "effort": found.get("effort"),
+           "context_tokens": tokens, "context_window": window,
+           "percent": round(100 * tokens / window, 1) if tokens is not None and window else None,
+           "as_of": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(found["at"])) if found.get("at") else None,
+           "conversation": conversation, "source": found.get("source")}
+    if as_json:
+        print(json.dumps(row))
+        return
+    parts = [f"{tab} {kind}"]
+    if tokens is None:
+        parts.append("no model call yet")
+    else:
+        model = row["model"] or "unknown model"
+        parts += [model + (f" ({row['effort']})" if row["effort"] else ""), agent_usage.context_text(tokens, window)]
+        if found.get("at"):
+            parts.append(f"as of {when(found['at'])}")
+    print(" · ".join(parts))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (RuntimeError, OSError, ValueError) as error:
+        sys.exit(f"rex-context: {error}")

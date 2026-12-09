@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""usage: rex-watch [--once] [parent] [timeout-seconds | --timeout SECONDS]
+
+Watches every child agent rex-spawn started from parent (default: this terminal, $REX_BLOCK) and prints one line each
+time one of them changes to a state worth acting on, then exits once all of them have stopped:
+  fixer [3c62d1] blocked (codex, permission 1a2b3c4d)             it needs someone: a prompt, modal or error
+  fixer [3c62d1] working (codex, resumed)                         someone answered it
+  fixer [3c62d1] done (claude-code, turn 1)                       its turn ended (done or idle)
+  fixer [3c62d1] gone (exit 0)                                    its program exited or its block closed
+  all 2 children stopped                                          each is done, idle or gone; exits 0
+The reference in brackets works with rex-send, rex-wait and `rex capture -b`. Each change is printed once: a child
+that stays blocked is not reported again until it changes. A child that starts working because you messaged it prints
+nothing. Children spawned after the watch started are picked up; ones gone before it started are left out.
+
+Claude: run it in a background Monitor right after rex-spawn (each line wakes you). Codex, Gemini and any foreground
+caller: `rex-watch --once`, which exits after the first batch of changes (exit 0) and remembers what it reported, so
+the next `rex-watch --once` waits for the next change instead of repeating it. Exits 1 when timeout-seconds pass first,
+2 when the parent has no children. Only the parent's own children: a child watches its own.
+This is the one watch to run: the lines you get are prompts for you, turn ends, `gone` and `all N children stopped`.
+The blocked line shows the prompt's kind and an 8-character digest of its message, never the message (it can quote a
+failed request with a credential in it); `rex capture -b <child>` shows what it asks. Blocked comes from the agent's
+status (for Codex's "Hooks need review", a separate status record), or from the screen for a startup modal that reports
+nothing. rex-watch never answers a prompt.
+"""
+import hashlib, json, math, os, sys, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from rex_agents import (SHELLS_RUNNING, STATE, Gone, NEEDS_SOMEONE, agent_status, now_ms, process_status, read_children,
+                        read_turns, resolve_block, safe_name, short_id, state_lock, turn_ended, write_json)
+
+POLL = 2  # seconds between rounds of status reads
+ACTIVE = set()  # blocks seen working or blocked: an agent that then goes idle ended its turn (a declined prompt or an
+#                 interrupt leaves agy `idle`, never `done`); the idle an agent reports on startup doesn't count
+OLD = 10 * 60 * 1000  # a child first seen gone that started longer ago than this is left out, not reported
+WATCH = os.path.join(STATE, "watch")  # <parent>.json: what `rex-watch --once` last reported per child
+
+
+def digest(text):
+    """A short stable stand-in for a status message: a message can quote a request that failed with a credential in it,
+    so neither the output nor the dedupe memory keeps it. Read the message itself with `rex capture -b <child>`."""
+    return hashlib.sha256((text or "").encode()).hexdigest()[:8] if text else ""
+
+
+def watch_parts(record):
+    """The parenthesised parts of a line: the agent, and for a blocked or errored one its kind and a digest of the
+    message. A working or idle message is kept only when it is Claude's fixed "N shells still running" one."""
+    parts = [record.get("app") or "no status"]
+    if record.get("state") in NEEDS_SOMEONE:
+        shown = " ".join(part for part in (record.get("kind"), digest(record.get("msg"))) if part)
+        if shown:
+            parts.append(shown)
+    else:
+        msg = record.get("msg") or ""
+        if SHELLS_RUNNING.match(msg.removeprefix("waiting: ")):
+            parts.append(msg)
+    return parts
+
+
+def child_state(block):
+    """(state, parts, signature) for one child; state is working, done, idle, blocked, error or gone."""
+    try:
+        process = process_status(block)
+        if process.get("last_exit") is not None:
+            code = process["last_exit"].get("exit_code", process["last_exit"].get("status"))
+            return "gone", ["exit " + str(code) if code is not None else "closed"], ["gone"]
+        record = agent_status(block)
+    except Gone:
+        return "gone", ["closed"], ["gone"]
+    state, parts = record.get("state"), watch_parts(record)
+    if state in ("working", "blocked", "error"):
+        ACTIVE.add(block)
+    if state in NEEDS_SOMEONE:
+        return state, parts, [state, record.get("kind"), digest(record.get("msg"))]
+    tracked = read_turns(block)
+    turn = tracked["turn"] if tracked else 0
+    if turn_ended(record) or (state == "idle" and (turn or block in ACTIVE)):
+        if turn:
+            parts.insert(1, f"turn {turn}")
+        shown = "idle" if state == "working" else state  # Claude's background-shell turn end
+        return shown, parts, ["done", turn or record.get("updated_at")]
+    return "working", parts, ["working"]
+
+
+def children_of(parent):
+    entry = read_children().get(parent) or {}
+    return [c for c in entry.get("children", []) if c.get("block")]
+
+
+def watch(parent, once, deadline):
+    memory_path = os.path.join(WATCH, safe_name(parent) + ".json")
+    memory = {"seen": {}, "all_stopped": False, "active": []}
+    if once:
+        try:
+            with open(memory_path) as f:
+                memory.update(json.load(f))
+        except (OSError, ValueError):
+            pass
+    ACTIVE.update(memory.get("active") or [])
+    seen = memory["seen"]  # block -> last signature (a list); "skip" for a child left out
+    while True:
+        children = children_of(parent)
+        if not children:
+            print(f"no child agents of {parent}", flush=True)
+            sys.exit(2)
+        printed, stopped = [], 0
+        for child in children:
+            block = child["block"]
+            if seen.get(block) == "skip":
+                stopped += 1
+                continue
+            state, parts, signature = child_state(block)
+            before = seen.get(block)
+            if before is None and state == "gone" and now_ms() - (child.get("started") or 0) > OLD:
+                seen[block] = "skip"
+                stopped += 1
+                continue
+            if state != "working":
+                stopped += state in ("done", "idle", "gone")
+            if signature == before:
+                continue
+            seen[block] = signature
+            was_needing = bool(before) and before[0] in NEEDS_SOMEONE
+            if state == "working" and not was_needing:
+                continue  # started, or a turn you started by messaging it
+            if state == "working":
+                parts = [parts[0], "resumed"]
+            name = child.get("label") or child.get("name") or block
+            printed.append(f"{name} [{short_id(block)}] {state} ({', '.join(parts)})")
+        all_stopped = stopped == len(children)
+        if all_stopped and not memory["all_stopped"]:
+            printed.append(f"all {len(children)} children stopped")
+        memory["all_stopped"] = all_stopped
+        memory["active"] = sorted(ACTIVE)
+        for text in printed:
+            print(text, flush=True)
+        if once:
+            with state_lock(memory_path):
+                write_json(memory_path, memory)
+        if (once and printed) or (not once and all_stopped):
+            return
+        if deadline is not None and time.monotonic() >= deadline:
+            print(f"timeout ({stopped} of {len(children)} children stopped)", flush=True)
+            sys.exit(1)
+        time.sleep(POLL if deadline is None else max(0, min(POLL, deadline - time.monotonic())))
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    once = "--once" in args
+    args = [a for a in args if a != "--once"]
+    deadline, timeout = None, None
+    if "--timeout" in args:
+        at = args.index("--timeout")
+        try:
+            timeout = float(args[at + 1])
+        except (IndexError, ValueError):
+            sys.exit("rex-watch: --timeout needs a number of seconds")
+        del args[at:at + 2]
+    elif args and args[-1].replace(".", "", 1).isdigit():
+        timeout = float(args.pop())
+    if timeout is not None:
+        if not math.isfinite(timeout) or timeout < 0:
+            sys.exit("rex-watch: timeout must be a finite, nonnegative number of seconds")
+        deadline = time.monotonic() + timeout
+    if len(args) > 1:
+        sys.exit("usage: rex-watch [--once] [parent] [timeout-seconds | --timeout SECONDS]")
+    target = args[0] if args else os.environ.get("REX_BLOCK")
+    if not target:
+        sys.exit("rex-watch: give a parent block, or run it in a Rex terminal ($REX_BLOCK)")
+    try:
+        parent = resolve_block(target)
+    except Gone:
+        parent = target  # a closed parent's children can still be watched by its full ID
+    watch(parent, once, deadline)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (RuntimeError, OSError, ValueError) as error:
+        sys.exit(f"rex-watch: {error}")

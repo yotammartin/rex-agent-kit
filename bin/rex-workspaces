@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""usage: rex-workspaces ls [--json]
+       rex-workspaces add <folder> [--label LABEL] [--json]
+       rex-workspaces rm <label|folder>
+       rex-workspaces folder <session>
+       rex-workspaces repos [--json]
+       rex-workspaces ensure
+       rex-workspaces watch
+
+A workspace is a Rex session tied to one folder, kept open. The list lives in <state>/workspaces.json
+({label, folder, session}). The settings' `workspaces` folders only seed an empty registry, once: the first `ensure` (or
+`watch`) of a registry that was never saved adds them. After that `add` and `rm` own the list, and a removed or
+renamed workspace stays that way.
+
+  ls      the workspaces, with their session IDs.
+  add     makes <folder> a workspace (label: the folder's name), creating its session with a shell tab in the
+          folder, or reusing an unregistered session with that label and folder. Prints the session ID (--json: the record).
+  rm      forgets a workspace (its session stays open, but is no longer kept).
+  folder  the folder of the workspace whose session is <session> (an ID or label); exits 1 for other sessions.
+  repos   git repos one or two levels under the settings' `repo_roots` (none by default), for "New Workspace…".
+  ensure  for each workspace: recreate its session if it is gone, and open a shell tab in its folder if it has none.
+  watch   ensure, then again whenever a tab closes or a session ends, reconnecting after a server restart. A
+          session the app closed while sub-agents ran in it goes to `rex-child rescue` first.
+          `rex-agent-kit install` can run it as the launchd agent dev.rex-agent-kit.workspaces (the workspace-keeper
+          feature). While the settings' `features.workspace_keeper` is false (it defaults to true: installing the feature is the opt-in) it idles: it
+          doesn't exit, doesn't recreate workspaces and doesn't guard closes. It never starts a Rex server. Spawning, listing, sending to, waiting on, showing and
+          hiding sub-agents work without it; it adds the close guards (see `rex-child`), which run only while the live
+          config offers the kit's actions (`rex actions`).
+
+A workspace follows its session ID through renames. The label is saved for recreation.
+"""
+import argparse, hashlib, json, os, select, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import kit_env, kit_settings
+from rex_agents import (STATE, Gone, live_blocks, process_status, read_children, rex, rex_command, state_lock,
+                        write_json)
+
+WORKSPACES = os.path.join(STATE, "workspaces.json")
+# Events that can leave a workspace without a tab or without its session.
+WATCHED = {"window_closed", "session_label_changed"}  # block_closed is read for the sub-agent tab guard
+SERVER_EVENTS = {"session_destroyed", "session_created", "session_moved"}
+
+
+GUARD_ACTIONS = {"kit_confirm_stop_subagent", "kit_confirm_stop_orphans"}  # what the close guards ask through
+_guards = {"checked": float("-inf"), "ready": False}
+
+
+def guards_enabled():
+    """The close guards run only while the live config offers the kit's actions they call (checked every 10 s), so a
+    keeper started before the kit was loaded never undoes a close it can't follow up."""
+    if time.monotonic() - _guards["checked"] > 10:
+        try:
+            offered = {a.get("name") for a in json.loads(rex("actions", "--json")).get("actions") or []}
+        except (RuntimeError, ValueError):
+            offered = set()
+        _guards.update(checked=time.monotonic(), ready=GUARD_ACTIONS <= offered)
+    return _guards["ready"]
+
+
+def read_registry():
+    try:
+        with open(WORKSPACES) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def read():
+    return read_registry().get("workspaces", [])
+
+
+def save(workspaces):
+    """Any save marks the registry initialized, so the settings' seeds never come back after a `rm`."""
+    write_json(WORKSPACES, {"workspaces": workspaces, "seeded": True})
+
+
+def seed():
+    """Add the settings' `workspaces` folders to a registry that was never saved. The caller holds the lock."""
+    registry = read_registry()
+    if registry.get("seeded") or registry.get("workspaces"):
+        return
+    seeds = []
+    for folder in kit_settings.load()["workspaces"]:
+        folder = os.path.realpath(os.path.expanduser(folder))
+        if os.path.isdir(folder) and all(folder != w["folder"] for w in seeds):
+            seeds.append({"label": os.path.basename(folder) or folder, "folder": folder})
+    if seeds:
+        save(seeds)
+
+
+def sessions():
+    return json.loads(rex("session", "ls", "--json")).get("sessions") or []
+
+
+def match(workspace, listed):
+    return next((s for s in listed if s["session_id"] == workspace.get("session")), None)
+
+
+def reusable_session(workspace, listed, registered):
+    candidates = []
+    for session in listed:
+        sid = session["session_id"]
+        if sid in registered or session.get("label") != workspace["label"]:
+            continue
+        try:
+            blocks = json.loads(rex("block", "ls", "-s", sid, "--json")).get("blocks") or []
+            for block in blocks:
+                if block.get("placement") != "placed" or block.get("creator_name") != "com.superlogical.terminal":
+                    continue
+                process = process_status(block["block_id"])
+                cwd = (process.get("foreground") or process.get("child") or {}).get("cwd")
+                if cwd and os.path.realpath(cwd) == workspace["folder"]:
+                    candidates.append(sid)
+                    break
+        except Gone:
+            continue
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def create_session(workspace):
+    options = {"cwd": workspace["folder"]}
+    window = {"layout": {"block": {"flavor": "com.superlogical.terminal.shell", "options": options}}}
+    args = {"label": workspace["label"], "initial_windows": [window]}
+    if workspace.get("session"):
+        restore = [WORKSPACES, workspace["session"], workspace["folder"], workspace["label"]]
+        args["idempotency_key"] = hashlib.sha256(json.dumps(restore).encode()).hexdigest()
+    created = json.loads(rex("api", "call", "session.create", json.dumps(args)))
+    return created["session_id"]
+
+
+def ensure_window(workspace):
+    sid = workspace["session"]
+    windows = json.loads(rex("window", "ls", "-s", sid, "--json")).get("windows") or []
+    if not windows:
+        rex("window", "new", "-s", sid, "-c", workspace["folder"], "--focus=false")
+
+
+def ensure():
+    with state_lock(WORKSPACES):
+        seed()
+        workspaces = read()
+        if not workspaces:
+            return []
+        listed = sessions()
+        changed = False
+        missing = [w for w in workspaces if match(w, listed) is None and os.path.isdir(w["folder"])]
+        failures = []
+        for workspace in sorted(missing, key=lambda w: w.get("position") or float("inf")):
+            try:
+                workspace["session"] = create_session(workspace)
+                # Save the new ID before moving. A failed move or subsequent reconnect must not duplicate it.
+                save(workspaces)
+                if workspace.get("position"):
+                    rex("session", "move", workspace["session"], "--index", str(workspace["position"]))
+            except (RuntimeError, ValueError) as error:
+                failures.append(str(error))
+        if missing:
+            listed = sessions()
+        for workspace in workspaces:
+            session = match(workspace, listed)
+            if session is None:
+                continue
+            label = session.get("label") or workspace["label"]
+            position = listed.index(session) + 1
+            changed |= (workspace["label"], workspace.get("position")) != (label, position)
+            workspace.update(label=label, position=position)
+            if os.path.isdir(workspace["folder"]):
+                try:
+                    ensure_window(workspace)
+                except Gone:
+                    continue  # a close after the snapshot will be handled on the next pass
+                except (RuntimeError, ValueError) as error:
+                    failures.append(str(error))
+        if changed:
+            save(workspaces)
+        if failures:
+            raise RuntimeError("; ".join(failures))
+    return workspaces
+
+
+def add(folder, label, as_json):
+    if not folder:
+        sys.exit("rex-workspaces: give a workspace folder")
+    folder = os.path.realpath(os.path.expanduser(folder))
+    if not os.path.isdir(folder):
+        sys.exit(f"rex-workspaces: not a folder: {folder}")
+    with state_lock(WORKSPACES):
+        seed()  # the configured seeds first: saving this one would mark the registry initialized and drop them
+        workspaces = read()
+        listed = sessions()
+        workspace = next((w for w in workspaces if w["folder"] == folder), None)
+        if workspace is None:
+            workspace = {"label": label or os.path.basename(folder) or folder, "folder": folder}
+            adopted = reusable_session(workspace, listed, {w.get("session") for w in workspaces})
+            if adopted:
+                workspace["session"] = adopted
+            workspaces.append(workspace)
+        session = match(workspace, listed)
+        if session:
+            workspace.update(label=session.get("label") or workspace["label"], position=listed.index(session) + 1)
+            ensure_window(workspace)
+        else:
+            workspace["session"] = create_session(workspace)
+            save(workspaces)
+            if workspace.get("position"):
+                rex("session", "move", workspace["session"], "--index", str(workspace["position"]))
+            else:
+                workspace["position"] = len(listed) + 1
+        save(workspaces)
+    print(json.dumps(workspace) if as_json else workspace["session"])
+
+
+def remove(target):
+    with state_lock(WORKSPACES):
+        workspaces = read()
+        folder = os.path.realpath(os.path.expanduser(target))
+        matches = [w for w in workspaces if target in (w["label"], w.get("session")) or folder == w["folder"]]
+        if not matches:
+            sys.exit(f"rex-workspaces: no workspace {target!r}")
+        if len(matches) > 1:
+            sys.exit(f"rex-workspaces: ambiguous workspace {target!r}; use its session ID or folder")
+        save([w for w in workspaces if w is not matches[0]])
+
+
+def folder_of(target):
+    workspaces = read()
+    matches = [w for w in workspaces if target == w.get("session")]
+    if not matches and not target.startswith("session:"):
+        matches = [w for w in workspaces if target == w["label"]]
+        if not matches and workspaces:
+            live = {s["session_id"] for s in sessions() if s.get("label") == target}
+            matches = [w for w in workspaces if w.get("session") in live]
+    if len(matches) == 1:
+        print(matches[0]["folder"])
+        return
+    sys.exit(1)
+
+
+def subfolders(path):
+    """The folders directly under `path`, by name; none for one that can't be read."""
+    try:
+        with os.scandir(path) as entries:
+            return sorted((e for e in entries if e.is_dir() and not e.name.startswith(".")), key=lambda e: e.name.lower())
+    except OSError:
+        return []
+
+
+def repos():
+    found = []
+    for root in kit_settings.load()["repo_roots"]:
+        for level_one in subfolders(os.path.expanduser(root)):
+            if os.path.exists(os.path.join(level_one.path, ".git")):
+                found.append(level_one.path)
+                continue
+            found.extend(e.path for e in subfolders(level_one.path) if os.path.exists(os.path.join(e.path, ".git")))
+    return found
+
+
+def keeper_enabled():
+    return kit_settings.load()["features"]["workspace_keeper"]
+
+
+def watch():
+    last_error = None
+    while True:
+        if not keeper_enabled():
+            time.sleep(10)  # idle, not exited: launchd would respawn an exit, and a later setting turns it on
+            continue
+        try:
+            with subprocess.Popen(rex_command("events", "--json"), stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL) as stream:
+                try:
+                    watch_events(stream)
+                    last_error = None
+                finally:
+                    if stream.poll() is None:
+                        stream.terminate()
+        except (RuntimeError, OSError, ValueError) as error:
+            message = str(error)
+            if message != last_error:
+                print(f"rex-workspaces: {message}", file=sys.stderr)
+            last_error = message
+        time.sleep(3)  # no server, or it restarted: try again
+
+
+def guard_child_tabs(windows, blocks):
+    """A closed tab that showed a sub-agent goes to `rex-child guard`, which brings back an agent the app closed.
+
+    The guard runs half a second after the close so a block_closed for a program that exited by itself has arrived."""
+    data = read_children().values()
+    shown = {child.get("tab") for entry in data for child in entry.get("children", [])}
+    shown |= {entry.get("slot_window") for entry in data if entry.get("slot")}  # a parent's tab with a child below
+    ambiguous = ["--ambiguous"] if len(windows) > 1 else []  # the app's undo can't tell these closes apart
+    subprocess.Popen([*kit_env.tool("rex-child"), "check-orphans"], stdin=subprocess.DEVNULL,
+                     start_new_session=True)  # a closed parent tab, or a parent whose program exited
+    for window in windows & shown:
+        subprocess.Popen([*kit_env.tool("rex-child"), "guard", window, *ambiguous, *sorted(b for b in blocks if b)],
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def guard_slots(changed, closed_windows, blocks):
+    """A session whose view changed while a child is shown below a panel in it goes to `rex-child guard-slot`, which
+    brings back a child whose pane the app closed. A tab that closed with one is `guard`'s (see guard_child_tabs)."""
+    data = read_children().values()
+    slotted = {entry.get("session") for entry in data if entry.get("slot")}
+    sessions = sorted(s for s in changed & slotted if s)
+    slot_windows = {entry.get("slot_window") for entry in data if entry.get("slot")}
+    ambiguous = ["--ambiguous"] if len(sessions) > 1 or closed_windows - slot_windows else []
+    for session in sessions:
+        subprocess.Popen([*kit_env.tool("rex-child"), "guard-slot", session, *ambiguous,
+                          *sorted(b for b in blocks if b)], stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def child_snapshot():
+    """Which recorded sub-agents run now: {"known": every recorded child, "live": those that run}. Taken after each
+    ensure pass, since a session the app closes is held, out of every listing, before the keeper can look at it."""
+    known = {c.get("block") for entry in read_children().values() for c in entry.get("children", [])}
+    return {"known": known, "live": known & live_blocks()}
+
+
+def running_children(session, snapshot, closed):
+    """The sub-agents recorded in `session` that were running when it closed, as far as the keeper knows: live at the
+    last snapshot or recorded since, and not closed since (block_closed)."""
+    return sorted(c["block"] for entry in read_children().values() if entry.get("session") == session
+                  for c in entry.get("children", []) if c.get("block")
+                  and (c["block"] in snapshot["live"] or c["block"] not in snapshot["known"])
+                  and c["block"] not in closed)
+
+
+def rescue_sessions(destroyed, closed_windows, snapshot, closed_blocks):
+    """A session the app closed with sub-agents running in it goes to `rex-child rescue`, which undoes the close and
+    keeps the session with a shell tab, so the sub-agents live on. It runs before ensure() recreates a workspace."""
+    ambiguous = ["--ambiguous"] if len(destroyed) > 1 or closed_windows else []
+    for session in destroyed:
+        if running_children(session, snapshot, closed_blocks):
+            try:
+                subprocess.run([*kit_env.tool("rex-child"), "rescue", session, *ambiguous],
+                               stdin=subprocess.DEVNULL, timeout=30)
+            except subprocess.TimeoutExpired:
+                print(f"rex-workspaces: rescuing {session} timed out", file=sys.stderr)
+
+
+def watch_events(stream):
+    pending = b""
+    due = time.monotonic()
+    closed_windows, closed_blocks, destroyed, guard_due, view_changed = set(), {}, set(), None, set()
+    snapshot = {"known": set(), "live": set()}
+    all_closed = set()  # every block_closed since the last snapshot
+    while True:
+        if not keeper_enabled():
+            return
+        wake = min(due, guard_due) if guard_due else due
+        ready, _, _ = select.select([stream.stdout], [], [], max(0, wake - time.monotonic()))
+        if ready:
+            chunk = os.read(stream.stdout.fileno(), 65536)
+            if not chunk:
+                return
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                inner = (event.get("payload") or {}).get("event") or {}
+                if event.get("type") in SERVER_EVENTS or inner.get("type") in WATCHED:
+                    due = min(due, time.monotonic() + 0.5)
+                if inner.get("type") == "session_view_changed":  # a pane closed, moved or opened
+                    session = (event.get("payload") or {}).get("session_id")
+                    if session and any(e.get("slot") and e.get("session") == session
+                                       for e in read_children().values()):
+                        view_changed.add(session)
+                        guard_due = guard_due or time.monotonic() + 0.25
+                if event.get("type") == "session_destroyed":
+                    destroyed.add((event.get("payload") or {}).get("session_id"))
+                    guard_due = guard_due or time.monotonic() + 0.25
+                if inner.get("type") == "window_closed":
+                    closed_windows.add((inner.get("payload") or {}).get("window_id"))
+                    guard_due = guard_due or time.monotonic() + 0.25
+                elif inner.get("type") == "block_closed":
+                    # a program that exits frees its block as its tab closes; a held block is freed a minute later
+                    closed_blocks[(inner.get("payload") or {}).get("block_id")] = time.monotonic()
+                    all_closed.add((inner.get("payload") or {}).get("block_id"))
+                    guard_due = guard_due or time.monotonic() + 0.25
+        if guard_due and time.monotonic() >= guard_due:
+            recent = {b for b, at in closed_blocks.items() if at > time.monotonic() - 2}
+            if guards_enabled():
+                if destroyed - {None}:
+                    rescue_sessions(destroyed - {None}, closed_windows, snapshot, all_closed)
+                guard_child_tabs(closed_windows, recent)
+                if view_changed:
+                    guard_slots(view_changed, closed_windows, recent)
+            closed_windows, closed_blocks, destroyed, guard_due, view_changed = set(), {}, set(), None, set()
+        if time.monotonic() >= due and not guard_due:  # a closed session is rescued before it is recreated
+            ensure()
+            snapshot, all_closed = child_snapshot(), set()
+            due = time.monotonic() + 30  # recover from missed startup events even if the stream stays open
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if args else 2)
+    command, rest = args[0], args[1:]
+    parser = argparse.ArgumentParser(prog=f"rex-workspaces {command}")
+    if command in ("ls", "add", "repos"):
+        parser.add_argument("--json", action="store_true")
+    if command == "add":
+        parser.add_argument("--label")
+        parser.add_argument("folder")
+    elif command in ("rm", "folder"):
+        parser.add_argument("target")
+    options = parser.parse_args(rest)
+    as_json = getattr(options, "json", False)
+    if command == "ls":
+        workspaces = read()
+        if as_json:
+            print(json.dumps(workspaces))
+        for w in [] if as_json else workspaces:
+            print(f"{w['label']:<20}  {w['folder']}  {w.get('session', '')}")
+    elif command == "add":
+        add(options.folder, options.label, as_json)
+    elif command == "rm":
+        remove(options.target)
+    elif command == "folder":
+        folder_of(options.target)
+    elif command == "repos":
+        found = repos()
+        print(json.dumps(found) if as_json else "\n".join(found))
+    elif command == "ensure":
+        ensure()
+    elif command == "watch":
+        watch()
+    else:
+        sys.exit(__doc__.strip())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError) as error:
+        sys.exit(f"rex-workspaces: {error}")
