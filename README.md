@@ -79,6 +79,8 @@ the kit's tools read them (the kit's actions also do this on first use). Until t
 |---|---|---|
 | `repo_roots` | `{}` | Folders whose git repos, one or two levels down, "New Workspace…" offers. |
 | `workspaces` | `{}` | Folders seeded as workspaces once, the first time `rex-workspaces ensure` or `watch` runs. After that `rex-workspaces add` and `rm` own the list. |
+| `agents.gemini.settings_file` | `""` | Path (`~/` allowed) to a JSON file of agy settings, such as `agentMode` and `permissions`, passed to every Gemini launch (the tabs and `rex-spawn`) through `--settings`. The kit's status line, and the Gemini API provider when `GEMINI_API_KEY` is set, are laid over it. Empty passes none, so agy keeps your own permissions. |
+| `new_menu_entries` | `{}` | Extra entries in the New menu (⌘N), after the agents: a list of `{ title = "…", command = { "~/bin/program", "arg" } }`. Picking one opens a tab running that command in the workspace's folder (else the focused pane's). The program isn't checked when the config loads, and a leading `~/` is your home. |
 | `agents.<kind>.model`, `.effort` | claude `opus`/`high`, codex `gpt-6.2-sol`/`high`, gemini `gemini-4-neon`/`high`, copilot `grok-4.7`/`high` | Passed to the agent unless you pass your own flag or resume a conversation. An empty string leaves the agent's own default. |
 | `prices.<claude\|codex\|gemini>.<model>.{input, output, cache_read, cache_write}` | a list-price table in `defaults.json` | The panel's cost estimates, in USD per 1M tokens; each rate from 0 to 10000. Estimates only. |
 | `panel.width` | `0.28` | Fraction of the parent's pane the panel takes, from 0.1 to 0.6. |

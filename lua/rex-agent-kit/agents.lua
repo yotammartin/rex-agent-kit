@@ -30,6 +30,15 @@ function M.install(K)
     }
   end
 
+  -- The `new_menu_entries` option: a tab running the entry's own command in the workspace's folder. The program is
+  -- not checked here (the tab shows the shell's error); a leading ~/ is the user's home.
+  local function open_entry_tab(ctx, entry)
+    local command = {}
+    for _, part in ipairs(entry.command) do table.insert(command, part) end
+    command[1] = command[1]:gsub("^~/", K.HOME .. "/")
+    return K.open_tab(ctx, command, K.workspace_folder(ctx) or K.focused_folder(ctx))
+  end
+
   -- New Workspace…: a known repo (git repos one or two levels under the configured repo_roots) or a typed path becomes
   -- a workspace session (an open one for that folder is reused), and the app switches to it.
   local function new_workspace(ctx, folder)
@@ -88,6 +97,9 @@ function M.install(K)
       for _, agent in ipairs(AGENTS) do
         table.insert(items, { id = agent.name, title = agent.title:gsub("^New ", ""):gsub(" Tab", ""), icon = "code" })
       end
+      for index, entry in ipairs(K.settings.new_menu_entries) do
+        table.insert(items, { id = "entry:" .. index, title = entry.title, icon = "code" })
+      end
       table.insert(items, { id = "session", title = "Session", icon = "plus" })
       table.insert(items, { id = "workspace", title = "Workspace…", icon = "folder" })
       local choice, why = rex.ui.pick{ title = "New", items = items }
@@ -100,6 +112,8 @@ function M.install(K)
       elseif choice == "workspace" then
         return new_workspace(ctx)
       end
+      local entry = tonumber(choice:match("^entry:(%d+)$"))
+      if entry then return open_entry_tab(ctx, K.settings.new_menu_entries[entry]) end
       for _, agent in ipairs(AGENTS) do
         if agent.name == choice then return K.open_agent_tab(ctx, { agent.kind }) end
       end

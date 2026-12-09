@@ -14,7 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = 1
 # Rex encodes an empty Lua table as a JSON object, so these always round-trip as lists.
-LISTS = ("repo_roots", "workspaces")
+LISTS = ("repo_roots", "workspaces", "new_menu_entries")
+STRING_LISTS = ("repo_roots", "workspaces")
 KINDS = ("claude", "codex", "gemini", "copilot")
 PRICED = ("claude", "codex", "gemini")
 PRICE_FIELDS = ("input", "output", "cache_read", "cache_write")
@@ -83,14 +84,24 @@ def validate(options):
     base = defaults()
     _check_map("options", options, base)
     options = _normalize(options)
-    for key in LISTS:
+    for key in STRING_LISTS:
         value = options.get(key, [])
         if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
             _fail(key, "expected a list of non-empty strings")
+    entries = options.get("new_menu_entries", [])
+    if not isinstance(entries, list):
+        _fail("new_menu_entries", "expected a list of { title = ..., command = { ... } } tables")
+    for index, entry in enumerate(entries, 1):
+        _check_map(f"new_menu_entries[{index}]", entry, ("title", "command"))
+        if not isinstance(entry.get("title"), str) or not entry["title"].strip():
+            _fail(f"new_menu_entries[{index}].title", "expected a non-empty string")
+        command = entry.get("command")
+        if not isinstance(command, list) or not command or not all(isinstance(part, str) and part for part in command):
+            _fail(f"new_menu_entries[{index}].command", "expected a non-empty list of non-empty strings (program first)")
     agents = options.get("agents", {})
     _check_map("agents", agents, KINDS)
     for kind, fields in agents.items():
-        _check_map(f"agents.{kind}", fields, ("model", "effort"))
+        _check_map(f"agents.{kind}", fields, ("model", "effort") + (("settings_file",) if kind == "gemini" else ()))
         for field, value in fields.items():
             if not isinstance(value, str):
                 _fail(f"agents.{kind}.{field}", "expected a string (empty keeps the agent's own default)")

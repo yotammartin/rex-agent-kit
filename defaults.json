@@ -2,10 +2,11 @@
   "_comment": "The single source of every default, read by lua/rex-agent-kit/settings.lua and lib/kit_settings.py. Keys starting with _ are notes. Override anything in ~/.config/rex/rex-agent-kit.lua.",
   "repo_roots": [],
   "workspaces": [],
+  "new_menu_entries": [],
   "agents": {
     "claude": {"model": "opus", "effort": "high"},
     "codex": {"model": "gpt-6.2-sol", "effort": "high"},
-    "gemini": {"model": "gemini-4-neon", "effort": "high"},
+    "gemini": {"model": "gemini-4-neon", "effort": "high", "settings_file": ""},
     "copilot": {"model": "grok-4.7", "effort": "high"}
   },
   "_prices": "Estimates only, USD per 1M tokens at list price, used for the sub-agents panel's cost column. Override in setup. Claude cache writes are priced at 1.25x (5 min) and 2x (1 h) of input.",

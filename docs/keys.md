@@ -12,7 +12,7 @@ Every binding the kit makes, from the table in `lua/rex-agent-kit/keys.lua`. Ove
 | `new_gemini` | `shift+cmd+g` | `kit_new_gemini` | Same for Gemini (`agy`). |
 | `new_copilot` | `shift+cmd+k` | `kit_new_copilot` | Same for the GitHub Copilot CLI. |
 | `new_workspace` | unbound | `kit_new_workspace` | Pick a git repo under `repo_roots`, or type a folder, and open it as a workspace. |
-| `new_menu` | `cmd+n` | `kit_new_menu` | Pick: terminal, an agent, session or workspace. |
+| `new_menu` | `cmd+n` | `kit_new_menu` | Pick: terminal, an agent (plus any `new_menu_entries`), session or workspace. |
 | `set_tab_group` | `cmd+g` | `kit_set_tab_group` | Put the focused tab in a group inside its session: a color dot and the group's name before its title. |
 | `open_clipboard_file` | `shift+cmd+o` | `kit_open_clipboard_file` | Open the file whose absolute path is on the clipboard in a viewer tab: Markdown in `rex-md`, anything else in `less`. Takes `file=/abs/path`. |
 | `agent_history` | `shift+cmd+h` | `kit_agent_history` | Pick a past Claude, Codex or Gemini conversation: focuses the pane already running it, else resumes it in a new tab. |

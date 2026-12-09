@@ -11,7 +11,8 @@ What the launcher adds:
   claude      a new session gets --session-id <uuid>, so Agent History and rex-context can find it.
   codex       --no-daemon, so Codex's shell commands run inside this terminal and see $REX_BLOCK.
   gemini      runs agy with a status line that reports the context size (and, per invocation only, the Gemini API
-              provider when GEMINI_API_KEY is set). A trailing prompt becomes -i.
+              provider when GEMINI_API_KEY is set). The settings (`agents.gemini.settings_file`, a JSON file of agy
+              settings such as its permissions) are passed the same way when set. A trailing prompt becomes -i.
   copilot     runs the GitHub Copilot CLI. A trailing prompt becomes -i. Not recorded for Agent History.
 A credential comes from the agent's usual environment variable. When it is unset and settings name a Keychain item
 (`credentials.keychain.<kind>`), the item is read into that variable for this process only.
@@ -87,10 +88,22 @@ def watch_codex(block, pid, resumed):
             previous = conversation
 
 
-def gemini_settings(provider_is_api_key):
-    # Per invocation only (agy --settings, never saved). It carries no permissions, so agy keeps the user's own.
+def gemini_settings(provider_is_api_key, settings_file=""):
+    # Per invocation only (agy --settings, never saved). Without `agents.gemini.settings_file` it carries no
+    # permissions, so agy keeps the user's own; with it, that file's settings come first and the status line (and the
+    # API-key provider) are laid over them.
     command = " ".join(shlex.quote(part) for part in (sys.executable, os.path.realpath(__file__), "--agy-statusline"))
-    settings = {"statusLine": {"type": "command", "command": command, "stack_with_default": True}}
+    settings = {}
+    if settings_file:
+        path = os.path.expanduser(settings_file)
+        try:
+            with open(path, encoding="utf-8") as f:
+                settings = json.load(f)
+        except (OSError, ValueError) as error:
+            sys.exit(f"rex-agent: agents.gemini.settings_file {path}: {error}")
+        if not isinstance(settings, dict):
+            sys.exit(f"rex-agent: agents.gemini.settings_file {path}: expected a JSON object")
+    settings["statusLine"] = {"type": "command", "command": command, "stack_with_default": True}
     if provider_is_api_key:
         settings["modelProvider"] = "gemini"
     return json.dumps(settings)
@@ -225,7 +238,7 @@ def build_command(kind, args, settings, block):
     elif kind == "codex":
         session = next((arg for arg in args if SESSION_ID.fullmatch(arg)), None) if at is not None else None
     elif kind == "gemini":
-        args = ["--settings", gemini_settings(bool(env.get("GEMINI_API_KEY"))), *prompt_as_interactive(kind, args)]
+        args = ["--settings", gemini_settings(bool(env.get("GEMINI_API_KEY")), chosen.get("settings_file", "")), *prompt_as_interactive(kind, args)]
         env["REX_AGY_LAUNCH"] = str(os.getpid())
     else:
         args = prompt_as_interactive(kind, args)

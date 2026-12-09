@@ -8,8 +8,12 @@ return {
 -- agents = {
 --   claude = { model = "opus", effort = "high" },
 --   codex = { model = "gpt-6.2-sol", effort = "high" },
---   gemini = { model = "gemini-4-neon", effort = "high" },
+--   gemini = { model = "gemini-4-neon", effort = "high", settings_file = "" },  -- a JSON file of agy settings, e.g. its permissions
 --   copilot = { model = "grok-4.7", effort = "high" },
+-- },
+-- extra entries in the New menu (the default is cmd+n): a title and the program to run (with arguments) in a new tab
+-- new_menu_entries = {
+--   { title = "My agent", command = { "~/bin/my-agent", "--flag" } },
 -- },
 -- estimates only, USD per 1M tokens at list price; override per model
 -- prices = {

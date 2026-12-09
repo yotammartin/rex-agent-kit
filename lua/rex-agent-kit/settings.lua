@@ -2,7 +2,7 @@
 -- (the same rules; this side fails at config load, that side guards the published file).
 local M = {}
 
-local LISTS = { repo_roots = true, workspaces = true }
+local LISTS = { repo_roots = true, workspaces = true, new_menu_entries = true }
 local KINDS = { claude = true, codex = true, gemini = true, copilot = true }
 local PRICED = { claude = true, codex = true, gemini = true }
 local PRICE_FIELDS = { input = true, output = true, cache_read = true, cache_write = true }
@@ -67,7 +67,7 @@ local function validate(options, defaults, binding_names)
   local top = {}
   for key in pairs(defaults) do top[key] = true end
   check_map("options", options, top)
-  for key in pairs(LISTS) do
+  for _, key in ipairs({ "repo_roots", "workspaces" }) do
     local value = options[key]
     if value ~= nil then
       if not is_list(value) then fail(key, "expected a list of folders") end
@@ -76,10 +76,25 @@ local function validate(options, defaults, binding_names)
       end
     end
   end
+  if options.new_menu_entries ~= nil then
+    local entries = options.new_menu_entries
+    if not is_list(entries) then fail("new_menu_entries", "expected a list of { title = ..., command = { ... } } tables") end
+    for index, entry in ipairs(entries) do
+      local path = "new_menu_entries[" .. index .. "]"
+      check_map(path, entry, { title = true, command = true })
+      if type(entry.title) ~= "string" or entry.title:match("^%s*$") then fail(path .. ".title", "expected a non-empty string") end
+      local command = entry.command
+      local valid = is_list(command) and next(command) ~= nil
+      for _, part in ipairs(valid and command or {}) do
+        if type(part) ~= "string" or part == "" then valid = false end
+      end
+      if not valid then fail(path .. ".command", "expected a non-empty list of non-empty strings (program first)") end
+    end
+  end
   if options.agents ~= nil then
     check_map("agents", options.agents, KINDS)
     for kind, fields in pairs(options.agents) do
-      check_map("agents." .. kind, fields, { model = true, effort = true })
+      check_map("agents." .. kind, fields, { model = true, effort = true, settings_file = kind == "gemini" or nil })
       for field, value in pairs(fields) do
         if type(value) ~= "string" then fail("agents." .. kind .. "." .. field, "expected a string (empty keeps the agent's own default)") end
       end
