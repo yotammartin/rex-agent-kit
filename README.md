@@ -1,5 +1,7 @@
 # rex-agent-kit
 
+![rex-agent-kit: multi-agent workspaces for the Rex terminal](docs/assets/banner.png)
+
 Multi-agent workspaces for the [Rex](https://www.superlogical.com/rex) terminal: Claude Code, Codex, Gemini and Copilot
 tabs, child agents with a live panel, and the keys to move between them.
 
