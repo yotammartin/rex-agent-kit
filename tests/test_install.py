@@ -31,8 +31,8 @@ case "$1 $2" in
   "skill setup") mkdir -p "$CLAUDE_CONFIG_DIR/skills/rex"; echo skill > "$CLAUDE_CONFIG_DIR/skills/rex/SKILL.md"
                  echo '{"hooks":{}}' > "$CLAUDE_CONFIG_DIR/settings.json"; exit 0;;
   "client ls") echo '{"clients":[{"client_id":"c","info":{"kind":"app"}}]}'; exit 0;;
+  "client inspect") if [ -n "$FAKE_NO_ACTIONS" ]; then echo '{"actions":[]}'; else echo '{"actions":[{"name":"client.close"}]}'; fi; exit 0;;
   "do kit_publish_settings") [ -n "$FAKE_NO_ACTION" ] && { echo "unknown action kit_publish_settings" >&2; exit 1; }; echo published; exit 0;;
-  "do session.select") if [ -n "$FAKE_RC_OFF" ]; then echo "Remote Control is turned off" >&2; else echo "SessionNotFound" >&2; fi; exit 1;;
 esac
 """
 FAKE_LAUNCHCTL = """#!/bin/sh
@@ -653,9 +653,10 @@ class Doctor(InstallCase):
         self.assertEqual(set(checks) >= {"claude", "codex", "gemini", "copilot", "glow"}, True)
         self.assertEqual(checks["cli"]["status"], "warn")
         self.assertIn("rex config reload", checks["settings"]["fix"])
-        self.assertEqual(checks["remote-control"]["status"], "ok")
-        _, checks = self.doctor({"FAKE_RC_OFF": "1"})
-        self.assertEqual(checks["remote-control"]["status"], "problem")
+        self.assertEqual(checks["remote-control"]["status"], "info")
+        _, checks = self.doctor({"FAKE_NO_ACTIONS": "1"})
+        self.assertEqual(checks["remote-control"]["status"], "warn")
+        self.assertFalse([line for line in self.calls() if " do " in line])
 
     def test_corrupt_settings_snapshot_reports_the_recovery_command(self):
         self.assertEqual(self.install("init").returncode, 0)

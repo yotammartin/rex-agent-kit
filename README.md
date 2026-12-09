@@ -116,9 +116,9 @@ it, which you can delete. Claude's `settings.json` is never copied, since it can
 ## Troubleshooting
 
 Run `rex-agent-kit doctor` (`--json` too). Each check prints `ok`, `info`, `warn` or `problem` with a fix; it exits 1
-only on a problem. It checks that `rex` is Rex's CLI, whether the Rex app is connected and Remote Control is on, the
-loader block, published settings, each feature, and which agents are on `PATH`. To tell whether Remote Control is on, it
-asks the app to select a session that doesn't exist, which changes nothing. `doctor --check-config` also runs
+only on a problem. It checks that `rex` is Rex's CLI, whether the Rex app is connected and offers actions, the
+loader block, published settings, each feature, and which agents are on `PATH`. It never drives the app, so it can't tell
+whether Remote Control is on: if switching to an agent's tab does nothing, check that setting. `doctor --check-config` also runs
 `rex config check` on your `init.lua`; that is off by default because it evaluates your whole config.
 
 - **"no `rex` on PATH" or "not Rex's CLI".** Link Rex's CLI as in Requirements, and put it before Homebrew's.

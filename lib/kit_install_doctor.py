@@ -32,24 +32,27 @@ def rex_checks(env):
     out = [check("rex", "ok", resolved)]
     clients = run([*rex, "client", "ls", "--json"])
     try:
-        app = any(c.get("info", {}).get("kind") == "app" for c in json.loads(clients.stdout)["clients"])
+        apps = [c for c in json.loads(clients.stdout)["clients"] if c.get("info", {}).get("kind") == "app"]
     except (AttributeError, ValueError, KeyError, TypeError):
-        app = None
-    if not app:
-        out.append(check("remote-control", "warn", "the Rex app is not connected" if app is False else
+        apps = None
+    if not apps:
+        out.append(check("remote-control", "warn", "the Rex app is not connected" if apps is not None else
                          "no Rex server is running", "open Rex.app, then turn on Remote Control in its settings"))
     else:
-        probe = run([*rex, "do", "session.select", "session_id=session:00000000-0000-0000-0000-000000000000",
-                     "window_id=window:00000000-0000-0000-0000-000000000000"])
-        said = ((probe.stdout + probe.stderr) if probe else "").lower()
-        if "remote control" in said:
-            out.append(check("remote-control", "problem", "Remote Control is off", "turn on Remote Control in the Rex "
-                             "app's settings; without it focusing a picked agent does nothing"))
-        elif "notfound" in said.replace(" ", ""):
-            out.append(check("remote-control", "ok", "the app accepted a remote action"))
+        # Remote Control can't be read without driving the app (any client action shows something in it, and a failed
+        # one shows a toast), so doctor only reports that the app is connected and offers actions.
+        inspected = run([*rex, "client", "inspect", apps[0].get("client_id", ""), "--json"])
+        try:
+            offered = len(json.loads(inspected.stdout)["actions"])
+        except (AttributeError, ValueError, KeyError, TypeError):
+            offered = 0
+        if offered:
+            out.append(check("remote-control", "info", f"the Rex app is connected and offers {offered} actions; whether "
+                             "Remote Control is on is not checked", "if switching to an agent's tab does nothing, turn on "
+                             "Remote Control in the Rex app's settings"))
         else:
-            out.append(check("remote-control", "warn", "could not tell whether Remote Control is on",
-                             "confirm it in the Rex app's settings"))
+            out.append(check("remote-control", "warn", "the Rex app is connected but offers no actions",
+                             "turn on Remote Control in the Rex app's settings"))
     return out
 
 
