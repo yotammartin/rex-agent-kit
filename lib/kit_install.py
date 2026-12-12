@@ -136,7 +136,18 @@ def remove_block(entry, env):
     kit_settings.invalidate()
 
 
-REMOVERS = {"block": remove_block, "hook": remove_hook,
+def remove_handler(entry, env):
+    """Give Markdown back to the app that was the default before install; exit 3 means that app is gone."""
+    app = Path(entry["path"])
+    if entry["previous"]:
+        result = run([str(app / "Contents/MacOS/rex-markdown"), "--set-default", entry["previous"]])
+        if result is None or result.returncode not in (0, 3):
+            raise Fail(f"could not make {entry['previous']} the default Markdown app again: "
+                       + ((result.stderr or result.stdout).strip() if result else "the handler app did not run"))
+    run([env.lsregister, "-u", str(app)])
+
+
+REMOVERS = {"handler": remove_handler, "block": remove_block, "hook": remove_hook,
             "job": lambda entry, env: launchctl("bootout", f"gui/{os.getuid()}/{LABEL}"),
             "link": lambda entry, env: os.unlink(entry["path"]),
             "file": lambda entry, env: os.unlink(entry["path"]),

@@ -1,0 +1,13 @@
+#!/bin/bash
+# rex-mdview FILE: show a Markdown file in this Rex pane, rendered by QLMarkdown (see mdview.swift).
+# Builds the viewer into ~/Library/Caches/rex-agent-kit the first time and whenever its source changes.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+src=$here/mdview.swift
+bin=$HOME/Library/Caches/rex-agent-kit/rex-mdview
+if [[ ! -x $bin || $src -nt $bin ]]; then
+  mkdir -p "$(dirname "$bin")"
+  chmod 700 "$(dirname "$bin")"
+  echo "Building rex-mdview…"
+  swiftc -O "$src" -o "$bin" || { echo "rex-mdview: build failed" >&2; read -r -n 1; exit 1; }
+fi
+exec "$bin" "$@"

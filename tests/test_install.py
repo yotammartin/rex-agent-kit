@@ -46,6 +46,22 @@ case "$1" in
 esac
 """
 FAKE_SECURITY = '#!/bin/sh\necho "security $*" >> "$FAKE_LOG"\nexit 44\n'
+FAKE_SWIFTC = """#!/bin/sh
+echo "swiftc $*" >> "$FAKE_LOG"
+while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
+cat > "$out" <<'BINARY'
+#!/bin/sh
+case "$1" in
+  --default-handler) cat "$FAKE_STATE/handler" 2>/dev/null; exit 0;;
+  --set-default) echo "set-default $2" >> "$FAKE_LOG"
+                 case " $FAKE_GONE " in *" $2 "*) exit 3;; esac
+                 echo "$2" > "$FAKE_STATE/handler"; exit 0;;
+esac
+BINARY
+chmod +x "$out"
+"""
+FAKE_CODESIGN = '#!/bin/sh\necho "codesign $*" >> "$FAKE_LOG"\n'
+FAKE_LSREGISTER = '#!/bin/sh\necho "lsregister $*" >> "$FAKE_LOG"\n'
 VENDOR = {"type": "command", "command": "/bin/sh -c 'rex --autostart=false __internal session-start --agent claude "
                                         "--feature-session-naming=false 2>/dev/null || true'", "timeout": 5}
 USER_HOOK = {"type": "command", "command": "my-own-hook"}
@@ -123,7 +139,8 @@ class Contract(InstallCase):
         self.write(self.settings, "{}")
         before = self.snapshot()
         items = self.plan()
-        self.assertEqual({i["feature"] for i in items}, {"init", "cli", "skill", "claude-hooks", "workspace-keeper"})
+        self.assertEqual({i["feature"] for i in items}, {"init", "cli", "skill", "claude-hooks", "workspace-keeper",
+                                                         "markdown-viewer"})
         for item in items:
             self.assertEqual(set(item), {"feature", "action", "path", "detail", "status", "done", "next"})
             self.assertEqual(item["done"], item["status"] in {"already-done", "satisfied-by-user"})
@@ -678,3 +695,107 @@ def link_names_in_repo():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarkdownViewer(InstallCase):
+    PREVIOUS = "com.example.editor"
+
+    def setUp(self):
+        super().setUp()
+        for name, body in (("swiftc", FAKE_SWIFTC), ("codesign", FAKE_CODESIGN), ("lsregister", FAKE_LSREGISTER)):
+            (self.fake / "bin" / name).write_text(body)
+            (self.fake / "bin" / name).chmod(0o755)
+        self.env.update({"REX_AGENT_KIT_LSREGISTER": str(self.fake / "bin/lsregister"), "FAKE_GONE": "",
+                         "REX_AGENT_KIT_APP_DIRS": str(self.home / "Applications")})
+        self.app = self.home / "Applications/Rex Markdown.app"
+        self.handler = self.fake / "state/handler"
+        self.handler.write_text(self.PREVIOUS + "\n")
+
+    def default(self):
+        return self.handler.read_text().strip()
+
+    def app_info(self):
+        return plistlib.loads((self.app / "Contents/Info.plist").read_bytes())
+
+    def test_plan_changes_nothing_and_names_both_steps(self):
+        before = self.snapshot()
+        self.assertEqual(self.statuses("markdown-viewer"),
+                         {("install-app", "Rex Markdown.app"): "will-change", ("set-default", "Rex Markdown.app"): "will-change"})
+        self.assertEqual((self.snapshot(), self.default()), (before, self.PREVIOUS))
+
+    def test_install_builds_the_app_and_switches_the_default_and_uninstall_restores_it(self):
+        result = self.install("markdown-viewer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = self.app_info()
+        self.assertEqual(info["CFBundleIdentifier"], "dev.rex-agent-kit.markdown")
+        self.assertEqual(info["RexAgentKitFallbackBundleID"], self.PREVIOUS)
+        self.assertEqual(info["RexAgentKitOpener"], str(REPO / "markdown-viewer/rex-md-open"))
+        self.assertEqual(info["RexAgentKitRexCLI"], str(self.fake / "bin/rex"))
+        self.assertEqual(self.default(), "dev.rex-agent-kit.markdown")
+        self.assertIn(f"lsregister -f {self.app}", self.calls())
+        self.assertEqual({i["status"] for i in self.plan("--only=markdown-viewer")}, {"already-done"})
+        again, journal = self.install("markdown-viewer"), self.journal.read_text()
+        self.assertEqual((again.returncode, self.journal.read_text()), (0, journal))
+        self.assertEqual(self.calls().count("set-default dev.rex-agent-kit.markdown"), 1)
+
+        undone = self.kit("uninstall", "--yes")
+        self.assertEqual(undone.returncode, 0, undone.stderr)
+        self.assertEqual(self.default(), self.PREVIOUS)
+        self.assertIn(f"lsregister -u {self.app}", self.calls())
+        self.assertFalse(self.app.exists() or self.app.parent.exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_no_previous_default_means_no_fallback_and_nothing_to_restore(self):
+        self.handler.write_text("")
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        self.assertNotIn("RexAgentKitFallbackBundleID", self.app_info())
+        self.assertEqual(self.kit("uninstall", "--yes").returncode, 0)
+        self.assertEqual([c for c in self.calls() if c == f"set-default "], [])
+        self.assertFalse(self.app.exists())
+
+    def test_uninstall_still_removes_the_app_when_the_previous_default_is_gone(self):
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        self.assertEqual(self.kit("uninstall", "--yes", extra={"FAKE_GONE": self.PREVIOUS}).returncode, 0)
+        self.assertFalse(self.app.exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_a_default_changed_since_install_is_left_alone(self):
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        self.handler.write_text("com.example.other\n")
+        statuses = {(i["action"]): i["status"] for i in json.loads(self.kit("uninstall", "--plan").stdout)}
+        self.assertEqual(statuses, {"remove-handler": "conflict", "remove-tree": "will-change"})
+        self.assertEqual(self.kit("uninstall", "--yes").returncode, 0)
+        self.assertEqual(self.default(), "com.example.other")
+        self.assertFalse(self.app.exists())
+
+    def test_a_foreign_app_or_a_missing_rex_is_a_conflict(self):
+        self.write(self.app / "Contents/Info.plist", "mine")
+        self.assertEqual(self.statuses("markdown-viewer"), {("install-app", "Rex Markdown.app"): "conflict"})
+        self.assertEqual(self.install("markdown-viewer").returncode, 1)
+        self.assertEqual(self.default(), self.PREVIOUS)
+        shutil.rmtree(self.app)
+        statuses = self.kit("install", "--plan", "--only=markdown-viewer", extra={"FAKE_NOT_REX": "1"})
+        self.assertEqual({i["status"] for i in json.loads(statuses.stdout)}, {"conflict"})
+
+    def test_a_failed_default_switch_is_reported_and_resumable(self):
+        broken = (self.fake / "bin/swiftc").read_text().replace('echo "$2" > "$FAKE_STATE/handler"; exit 0', "exit 1")
+        (self.fake / "bin/swiftc").write_text(broken)
+        result = self.install("markdown-viewer")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("could not make Rex Markdown the default", result.stderr)
+        self.assertEqual(self.default(), self.PREVIOUS)
+
+    def test_doctor_reports_the_feature_and_whether_qlmarkdown_is_there(self):
+        def doctor():
+            return {r["check"]: r for r in json.loads(self.kit("doctor", "--json").stdout)}
+        self.assertEqual(doctor()["markdown-viewer"]["status"], "info")
+        self.assertNotIn("qlmarkdown", doctor())
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        report = doctor()
+        self.assertEqual((report["markdown-viewer"]["status"], report["qlmarkdown"]["status"]), ("ok", "warn"))
+        self.assertIn("brew install --cask qlmarkdown", report["qlmarkdown"]["fix"])
+        self.write(self.home / "Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli", "")
+        (self.home / "Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli").chmod(0o755)
+        self.assertEqual(doctor()["qlmarkdown"]["status"], "ok")
+        self.handler.write_text("com.example.other\n")
+        self.assertEqual(doctor()["markdown-viewer"]["status"], "warn")

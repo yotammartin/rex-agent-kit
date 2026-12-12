@@ -5,8 +5,8 @@ import shutil
 
 import kit_env
 import kit_settings
-from kit_install_env import END, START, Journal, loaded_job, run
-from kit_install_features import PLANNERS, find_rex, is_rex, link_names, loader_block
+from kit_install_env import END, MARKDOWN_BUNDLE_ID, START, Journal, default_handler, loaded_job, run
+from kit_install_features import PLANNERS, find_rex, is_rex, link_names, loader_block, qlmarkdown
 
 
 def check(name, status, detail, fix=None):
@@ -146,6 +146,29 @@ def feature_checks(env, journal):
     return out
 
 
+def markdown_viewer_checks(env, journal):
+    if not journal.owned(f"markdown-viewer:{env.markdown_app}", env):
+        return [check("markdown-viewer", "info", "not installed", "optional: `rex-agent-kit install --only=markdown-viewer`")]
+    out = []
+    current = default_handler(env.markdown_app)
+    if current == MARKDOWN_BUNDLE_ID:
+        out.append(check("markdown-viewer", "ok", f"{env.markdown_app} is the default app for Markdown"))
+    else:
+        out.append(check("markdown-viewer", "warn", f"{env.markdown_app} is installed but "
+                         + (f"{current} is" if current else "another app is") + " the default app for Markdown",
+                         "rerun `rex-agent-kit install --only=markdown-viewer --yes`"))
+    if qlmarkdown(env) is None:
+        out.append(check("qlmarkdown", "warn", "QLMarkdown is not installed; a ⌘-clicked Markdown path opens in glow "
+                         "(or less) instead of the rendered preview",
+                         "`brew install --cask qlmarkdown`, or get it from https://github.com/sbarex/QLMarkdown"))
+    elif not shutil.which("swiftc"):
+        out.append(check("qlmarkdown", "warn", "QLMarkdown is installed but swiftc is not, so the preview can't be built",
+                         "install Xcode's command line tools (`xcode-select --install`)"))
+    else:
+        out.append(check("qlmarkdown", "ok", str(qlmarkdown(env))))
+    return out
+
+
 def agent_checks(env):
     report = kit_env.check()
     out = []
@@ -173,7 +196,7 @@ def journal_checks(env, journal):
 def cmd_doctor(args, env):
     journal = Journal(env)
     results = [*rex_checks(env), *init_checks(env, args.check_config), *feature_checks(env, journal), *cli_checks(env),
-               *keeper_checks(env), *agent_checks(env), *journal_checks(env, journal)]
+               *keeper_checks(env), *markdown_viewer_checks(env, journal), *agent_checks(env), *journal_checks(env, journal)]
     if args.json:
         print(json.dumps(results, indent=2))
     else:

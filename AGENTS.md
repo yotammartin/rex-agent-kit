@@ -20,6 +20,8 @@ The rule: change nothing the user didn't approve. The installer is built for tha
    - `skill`: Rex's Claude skill, into `~/.claude/skills/rex`.
    - `claude-hooks`: SessionStart and Stop hooks in `~/.claude/settings.json`.
    - `workspace-keeper`: a LaunchAgent that keeps workspaces open.
+   - `markdown-viewer`: `~/Applications/Rex Markdown.app`, made the default app for Markdown files (the previous
+     default is restored by `uninstall`). It changes a system default, so ask before including it.
 
    `init` is what loads the kit; the others are optional. Don't assume yes for any of them.
 5. Apply only their choice: `rex-agent-kit install --yes --only=<their features>` (comma-separated, no spaces). It

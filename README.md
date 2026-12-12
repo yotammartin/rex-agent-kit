@@ -27,6 +27,10 @@ Not affiliated with or endorsed by Superlogical; Rex is a trademark of its owner
 - **Keys.** ⌘⇧A lists a parent's sub-agents, ⌘⇧H searches past Claude, Codex and Gemini conversations and resumes
   one, ⌘⇧O opens the file path on the clipboard, ⌥⌘C copies an agent's reference for `rex-send`. Every binding
   and its override name: [docs/keys.md](docs/keys.md).
+- **Markdown preview (optional).** ⌘-click a `.md` path in a Rex terminal and it opens in a new pane beside the
+  focused one, rendered by [QLMarkdown](https://github.com/sbarex/QLMarkdown) (without it, in `glow` or `less`). In a
+  tab with the sub-agents panel the pane opens at the bottom of the panel's column. Esc asks before closing it. A
+  Markdown file opened while another app is in front goes to the app that was the default before.
 - **Claude hooks (optional).** Record Claude's conversation for Agent History and `rex-context`, and report a Claude
   turn that left a background shell running as idle instead of working.
 
@@ -39,6 +43,8 @@ Not affiliated with or endorsed by Superlogical; Rex is a trademark of its owner
   conversation picked in Agent History).
 - Python 3.9 or newer. `swift` (Xcode's command line tools) draws the panel's icons from Rex.app's glyphs; without it
   the panel uses text glyphs. `glow` is optional: Markdown files open in `less` without it.
+- For the Markdown preview: QLMarkdown (`brew install --cask qlmarkdown`; without it the preview is `glow`/`less`), `swiftc`
+  to build the viewer, and Accessibility access for the viewer, which macOS asks for the first time one opens.
 - Whichever agents you use, installed and signed in: `claude`, `codex`, `agy`, `copilot`.
 
 ## Install
@@ -57,6 +63,7 @@ The installer prints what it would change and asks y/N per feature before it wri
 | `skill` | Copies Rex's own Claude skill to `~/.claude/skills/rex`, when absent. |
 | `claude-hooks` | Adds a SessionStart and a Stop hook to `~/.claude/settings.json`; they do nothing outside a Rex terminal. |
 | `workspace-keeper` | A LaunchAgent, `dev.rex-agent-kit.workspaces`, that runs `rex-workspaces watch`. |
+| `markdown-viewer` | Builds `~/Applications/Rex Markdown.app` and makes it the default app for Markdown files; the previous default is recorded, used for Markdown opened outside Rex, and restored by `uninstall`. |
 
 Then `rex config reload`, and `~/.local/share/rex-agent-kit/bin/rex-agent-kit doctor`.
 
@@ -114,7 +121,7 @@ Recipes for agents: [docs/agent-workflows.md](docs/agent-workflows.md).
 ## Uninstall
 
 `rex-agent-kit uninstall` (`--plan` to preview, `--yes` to skip the questions) reverses exactly what the installer
-recorded: the loader block, the options file when unedited, the links, the skill, the hook entries, the LaunchAgent.
+recorded: the loader block, the options file when unedited, the links, the skill, the hook entries, the LaunchAgent, the Markdown handler app and the default it replaced.
 It leaves anything that changed since install, and says so. An edited `init.lua` keeps a `.bak-rex-agent-kit-<time>` copy next to
 it, which you can delete. Claude's `settings.json` is never copied, since it can hold credentials. Then `rex config reload`, and delete the clone and `~/.local/state/rex-agent-kit` if you want them gone.
 

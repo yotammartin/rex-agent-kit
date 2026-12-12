@@ -1,0 +1,62 @@
+#!/bin/bash
+# rex-md-open FILE...: show each Markdown file in a new pane beside the pane focused in the Rex session on screen: with
+# rex-mdview (QLMarkdown rendering) when QLMarkdown is installed, else with the kit's rex-md (glow). The Rex Markdown
+# handler app runs it when a .md path is ⌘-clicked in Rex.
+set -eo pipefail
+export PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+unset REX_BLOCK REX_SESSION
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+rex=${REX_CLI:-$(command -v rex || true)}
+[[ -x $rex ]] || { echo "rex-md-open: no rex command" >&2; exit 1; }
+viewer=$here/rex-mdview
+[[ -x /Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli ||
+  -x $HOME/Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli ]] || viewer=$here/../bin/rex-md
+session=$(osascript -e 'tell application "Rex" to get id of current session')
+session=${session##*/}
+[[ $session == session:* ]] || { echo "rex-md-open: Rex shows no session" >&2; exit 1; }
+query=$(python3 -I -c 'import json,sys; print(json.dumps({"queries":[""],"kinds":["block"],"scope":{"session":sys.argv[1]}}))' "$session")
+block=$("$rex" api call target.resolve "$query" |
+  python3 -I -c 'import json,sys; r=json.load(sys.stdin)["results"][0]; print(r["target"]["block_id"] if r["status"]=="resolved" else "")')
+[[ -n $block ]] || { echo "rex-md-open: no focused pane in $session" >&2; exit 1; }
+# In a tab with the kit's sub-agents panel, open at the bottom of the panel's column: below the panel (which keeps the
+# top 35%, as for a child shown there), or below the sub-agent shown under it. Otherwise split the focused pane right.
+view=$(python3 -I -c 'import json,sys; print(json.dumps({"session_id":sys.argv[1]}))' "$session")
+read -r -a placement < <("$rex" api call session.view "$view" |
+  python3 -I -c '
+import json, sys
+block = sys.argv[1]
+
+def leaves(node):
+    split = node.get("split")
+    if split is None:
+        return [(node["block_id"], node["rect"])] if node.get("block_id") else []
+    return leaves(split["before"]) + leaves(split["after"])
+
+for window in json.load(sys.stdin)["windows"]:
+    blocks = [b for layer in window["layers"] for b in layer["blocks"]]
+    if not any(b["block_id"] == block for b in blocks):
+        continue
+    panel = next((b["block_id"] for b in blocks if b.get("label") == "sub-agents"), None)
+    rects = dict(leaf for layer in window["layers"] if layer.get("kind") == "tiled" for leaf in leaves(layer["layout"]))
+    if panel not in rects:
+        break
+    x, _, width, _ = rects[panel]
+    column = [(r[1], b) for b, r in rects.items() if abs(r[0] - x) < 1e-6 and abs(r[2] - width) < 1e-6]
+    bottom = max(column)[1]
+    print("-b", bottom, "--split", "below", "--ratio", "35" if bottom == panel else "50")
+    sys.exit()
+print("-b", block)
+' "$block")
+[[ ${#placement[@]} -gt 0 ]] || { echo "rex-md-open: could not read the session layout" >&2; exit 1; }
+opened=""
+for file in "$@"; do
+  opened=$("$rex" split "${placement[@]}" -c "$(dirname "$file")" --json -- env "PATH=$PATH" "REX_CLI=$rex" "$viewer" "$file" |
+    python3 -I -c 'import json,sys; print(json.load(sys.stdin)["block_ids"][0])')
+  echo "$opened"
+done
+# A ⌘-click focuses the clicked pane, and that can land after the split focused the new one; focus it again once the
+# click is over, so pane keys such as zoom (⌘⇧↩) act on the preview right away.
+if [[ -n $opened ]]; then
+  { sleep 0.3; "$rex" focus "$opened"; } >/dev/null 2>&1 &
+  disown
+fi

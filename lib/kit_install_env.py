@@ -12,7 +12,8 @@ import tempfile
 import time
 
 LABEL = "dev.rex-agent-kit.workspaces"
-FEATURES = ("init", "cli", "skill", "claude-hooks", "workspace-keeper")
+FEATURES = ("init", "cli", "skill", "claude-hooks", "workspace-keeper", "markdown-viewer")
+MARKDOWN_BUNDLE_ID = "dev.rex-agent-kit.markdown"
 START = "-- >>> rex-agent-kit >>>"
 END = "-- <<< rex-agent-kit <<<"
 SECRET_KEY = re.compile(r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|AUTH|CREDENTIALS)(?:_|$)|^ANTHROPIC_CUSTOM_HEADERS$", re.I)
@@ -34,6 +35,9 @@ class Env:
         self.bin_dir = self.home / ".local/bin"
         self.claude_dir = self.home / ".claude"
         self.plist = self.home / "Library/LaunchAgents" / (LABEL + ".plist")
+        self.markdown_app = self.home / "Applications/Rex Markdown.app"
+        self.lsregister = os.environ.get("REX_AGENT_KIT_LSREGISTER") or (
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
         self.scratch = []
         self.backups = {}
         self.stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
@@ -211,6 +215,13 @@ def loaded_job(env):
     return "ours" if f"path = {env.plist}" in lines and arguments == keeper_arguments(env) else "foreign"
 
 
+def default_handler(app):
+    """Bundle id of the app that opens Markdown ('' for none), asked of the handler app's own binary; None when that
+    can't run."""
+    result = run([str(app / "Contents/MacOS/rex-markdown"), "--default-handler"])
+    return result.stdout.strip() if result and result.returncode == 0 else None
+
+
 def event_handlers(path, event):
     data = json.loads(path.read_text())
     return [h for entry in data.get("hooks", {}).get(event, []) for h in entry.get("hooks", [])]
@@ -245,6 +256,13 @@ def observe(entry, env):
         except (ValueError, AttributeError, TypeError):
             return "other"
         return {0: "before", 1: "after"}.get(count, "other")
+    if kind == "handler":
+        if not (path / "Contents/MacOS/rex-markdown").is_file():
+            return "before"
+        current = default_handler(path)
+        if current == MARKDOWN_BUNDLE_ID:
+            return "after"
+        return "before" if current is not None and current == (entry["previous"] or "") else "other"
     if kind == "job":
         state = loaded_job(env)
         return {"ours": "after", "unloaded": "before", None: "before"}.get(state, "other")
