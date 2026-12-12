@@ -51,7 +51,7 @@ child's estimated cost; the prices are the options file's `prices` table.
 
 ## Opening a file for the user
 
-Markdown in a viewer tab that re-wraps when the pane resizes (`rex-md`, on `PATH` with the `cli` feature, uses `glow` when installed, else `less`):
+Markdown in a viewer tab that re-wraps when the pane resizes (`rex-md`, on `PATH` with the `cli` feature, uses `glow` when installed, else `less`; it joins wrapped paragraph lines, and `REX_MD_STYLE` names a glow style or a JSON style file):
 
 ```sh
 rex window new notes.md --focus=false -- rex-md /abs/path/notes.md

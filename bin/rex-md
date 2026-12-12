@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 # rex-md <file>: render Markdown with glow, re-wrapping when the pane resizes. Without glow the file opens in less.
-import os, shutil, signal, subprocess, sys, tempfile
+# REX_MD_STYLE picks the glow style: a style name or the path of a JSON style file (default "auto").
+import os, re, shutil, signal, subprocess, sys, tempfile
+
+# A line that starts its own block (heading, list item, quote, table row, fence, rule, HTML, indented code), so it is
+# never joined onto the line before it.
+BLOCK_START = re.compile(r"\s*([#>|<]|[-*+]\s|\d+[.)]\s|```|~~~|([-*_]\s*){3,}$)|\s{4,}\S|\t")# A relative link or image target: glow reads the page from stdin, so it can't resolve these against the file's folder.
+RELATIVE_TARGET = re.compile(r"(\]\()(?![a-zA-Z][a-zA-Z0-9+.-]*:|/|#|<)([^)\s]+)")
 
 resized = False
 stopping = 0
@@ -24,6 +30,25 @@ def stop(child):
             child.wait()
 
 
+def join_soft_breaks(text):
+    """Join the lines of each paragraph, as a Markdown viewer does: glow keeps every source line break."""
+    lines, in_fence = [], False
+    for line in text.split("\n"):
+        fence = line.lstrip().startswith(("```", "~~~"))
+        previous = lines[-1] if lines else ""
+        joinable = (not in_fence and not fence and line.strip() and previous.strip()
+                    and not BLOCK_START.match(line)
+                    and not previous.lstrip().startswith(("#", "|", "```", "~~~", "<"))
+                    and not previous.endswith(("  ", "\\")))
+        if joinable:
+            lines[-1] = previous.rstrip() + " " + line.strip()
+        else:
+            lines.append(line)
+        if fence:
+            in_fence = not in_fence
+    return "\n".join(lines)
+
+
 def main():
     global resized
     if len(sys.argv) != 2:
@@ -39,17 +64,18 @@ def main():
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".ansi") as rendered:
         while not stopping:
             resized = False
-            # Validate on every render; glow may otherwise treat missing paths as text.
-            with open(path, "rb"):
-                pass
+            with open(path, encoding="utf-8", errors="replace") as source:
+                markdown = join_soft_breaks(source.read())
+            folder = os.path.dirname(path)
+            markdown = RELATIVE_TARGET.sub(lambda m: m.group(1) + os.path.normpath(os.path.join(folder, m.group(2))), markdown)
             child = subprocess.Popen(
-                ["glow", "-s", "auto", "-w", str(shutil.get_terminal_size().columns), path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ["glow", "-s", os.environ.get("REX_MD_STYLE") or "auto", "-w", str(shutil.get_terminal_size().columns), "-"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env={**os.environ, "CLICOLOR_FORCE": "1"})
             try:
                 while True:
                     try:
-                        output, error = child.communicate(timeout=0.1)
+                        output, error = child.communicate(markdown.encode("utf-8"), timeout=0.1)
                         break
                     except subprocess.TimeoutExpired:
                         if stopping:
