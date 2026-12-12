@@ -35,6 +35,7 @@ return {
 --     ["claude-haiku-4-5"] = { input = 1.0, output = 5.0, cache_read = 0.1 },
 --   },
 --   codex = {
+--     ["gpt-6.3-astra"] = { input = 8.0, output = 40.0, cache_read = 0.4, cache_write = 10.0 },
 --     ["gpt-6.2-astra"] = { input = 8.0, output = 40.0, cache_read = 0.4, cache_write = 10.0 },
 --     ["gpt-6.2-sol"] = { input = 2.0, output = 10.0, cache_read = 0.1, cache_write = 2.5 },
 --     ["gpt-6.1-terra"] = { input = 1.0, output = 5.0, cache_read = 0.05, cache_write = 1.25 },
