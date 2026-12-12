@@ -8,8 +8,8 @@ import shlex
 import shutil
 
 import kit_env
-from kit_install_env import END, LABEL, MARKDOWN_BUNDLE_ID, START, Fail, default_handler, atomic_write, event_handlers, keeper_arguments, loaded_job
-from kit_install_env import missing_dirs, read_raw, run, secret_env_keys, sha, tree_hash
+from kit_install_env import END, LABEL, MARKDOWN_BUNDLE_ID, START, Fail, default_handler, atomic_write, event_handlers, handler_tool
+from kit_install_env import keeper_arguments, loaded_job, missing_dirs, observe, read_raw, remove_dirs, run, secret_env_keys, sha, tree_hash
 
 HOOK_EVENTS = (("SessionStart", "--session-start"), ("Stop", "--stop"))
 LONG_COMMENT = re.compile(r"--\[(=*)\[")
@@ -446,29 +446,28 @@ QLMARKDOWN_CLI = "QLMarkdown.app/Contents/Resources/qlmarkdown_cli"
 
 
 def qlmarkdown(env):
-    """Path of QLMarkdown's command line converter, or None when the app is not installed. $REX_AGENT_KIT_APP_DIRS
-    (colon separated) replaces the folders searched."""
+    """Path of QLMarkdown's command line converter, or None when the app is not installed or the converter can't run.
+    $REX_AGENT_KIT_APP_DIRS (colon separated) replaces the folders searched."""
     override = os.environ.get("REX_AGENT_KIT_APP_DIRS")
     folders = [Path(f) for f in override.split(":") if f] if override is not None else [Path("/Applications"), env.home / "Applications"]
     for folder in folders:
-        if (folder / QLMARKDOWN_CLI).is_file():
+        if (folder / QLMARKDOWN_CLI).is_file() and os.access(folder / QLMARKDOWN_CLI, os.X_OK):
             return folder / QLMARKDOWN_CLI
     return None
 
 
-def build_markdown_app(env, rex):
-    """Stage the signed handler app in a scratch folder: (bundle path, bundle id of the current default app or '')."""
+def build_markdown_app(env, rex, recorded_previous):
+    """Stage the signed handler app in a scratch folder: (bundle path, bundle id of the app to hand other opens to, or
+    ''). The recorded previous default, when install has one, wins over the current default, which may be this app."""
     viewer = env.root / "markdown-viewer"
+    tool = handler_tool(env, build=True)
     bundle = env.scratch_dir() / env.markdown_app.name
     binary = bundle / "Contents/MacOS/rex-markdown"
     binary.parent.mkdir(parents=True)
-    built = run(["swiftc", "-O", str(viewer / "handler.swift"), "-o", str(binary)])
-    if built is None or built.returncode != 0:
-        raise Fail("building the Markdown handler app failed: " + ((built.stderr or built.stdout).strip() if built
-                                                                   else "swiftc did not run"))
-    previous = default_handler(bundle)
+    shutil.copy2(tool, binary)
+    previous = recorded_previous if recorded_previous is not None else default_handler(env)
     if previous is None:
-        raise Fail("the built Markdown handler app did not run")
+        raise Fail("the Markdown handler helper did not run")
     if previous == MARKDOWN_BUNDLE_ID:
         previous = ""
     info = plistlib.loads((viewer / "Info.plist").read_bytes())
@@ -487,13 +486,15 @@ def plan_markdown_viewer(env, journal):
     app, key = env.markdown_app, f"markdown-viewer:{env.markdown_app}"
     hkey = f"markdown-viewer:default:{MARKDOWN_BUNDLE_ID}"
     detail = f"build the handler app {app.name} from markdown-viewer/handler.swift and sign it ad hoc"
-    owned = journal.owned(key, env)
-    if os.path.lexists(app) and not owned:
-        return [conflict("markdown-viewer", "install-app", app, detail, f"{app} exists and is not this kit's; move it "
-                         "aside or skip the `markdown-viewer` feature")]
+    recorded = journal.get(key)
+    state = observe(recorded, env) if recorded else None
+    if os.path.lexists(app) and state != "after":
+        return [conflict("markdown-viewer", "install-app", app, detail, f"{app} " + (
+            "was changed after install, and the kit won't run it; move it aside, or skip the `markdown-viewer` feature"
+            if recorded else "exists and is not this kit's; move it aside or skip the `markdown-viewer` feature"))]
     rex = find_rex()
     missing = [name for name in ("swiftc", "codesign") if not shutil.which(name)]
-    if not owned and (missing or not is_rex(rex)):
+    if state != "after" and (missing or not is_rex(rex)):
         return [conflict("markdown-viewer", "install-app", app, detail, "install Xcode's command line tools "
                          "(`xcode-select --install`)" if missing else "install Rex and put its CLI first on PATH "
                          "(`rex-agent-kit doctor` shows which `rex` this is)")]
@@ -501,15 +502,18 @@ def plan_markdown_viewer(env, journal):
     entry = {"key": key, "feature": "markdown-viewer", "kind": "tree", "path": str(app), "before": None, "after": None,
              "created_dirs": missing_dirs(app.parent)}
     handler = {"key": hkey, "feature": "markdown-viewer", "kind": "handler", "path": str(app), "previous": None}
+    chosen = journal.get(hkey)
+    chosen = chosen if chosen and chosen["status"] == "done" else None
 
     def prepare_app():
-        staged["path"], staged["previous"] = build_markdown_app(env, rex)
+        staged["path"], staged["previous"] = build_markdown_app(env, rex, chosen["previous"] if chosen else None)
         entry["after"] = tree_hash(staged["path"])
 
     def prepare_handler():
-        previous = staged["previous"] if staged else default_handler(app)
+        handler_tool(env, build=True)
+        previous = staged["previous"] if staged else default_handler(env)
         if previous is None:
-            raise Fail("the Markdown handler app did not run")
+            raise Fail("the Markdown handler helper did not run")
         handler["previous"] = "" if previous == MARKDOWN_BUNDLE_ID else previous
 
     def install_app():
@@ -517,21 +521,27 @@ def plan_markdown_viewer(env, journal):
         shutil.copytree(staged["path"], app, symlinks=True)
         registered = run([env.lsregister, "-f", str(app)])
         if registered is None or registered.returncode != 0:
+            shutil.rmtree(app, ignore_errors=True)
+            remove_dirs(entry["created_dirs"])
             raise Fail("lsregister could not register " + str(app))
 
     def set_default():
-        result = run([str(app / "Contents/MacOS/rex-markdown"), "--set-default", MARKDOWN_BUNDLE_ID])
-        if result is None or result.returncode != 0 or default_handler(app) != MARKDOWN_BUNDLE_ID:
+        result = run([str(handler_tool(env, build=True)), "--set-default", MARKDOWN_BUNDLE_ID])
+        if result is None or result.returncode != 0 or default_handler(env) != MARKDOWN_BUNDLE_ID:
             raise Fail("could not make Rex Markdown the default Markdown app" +
                        (": " + result.stderr.strip() if result and result.stderr.strip() else ""))
 
     app_item = (Item("markdown-viewer", "install-app", app, detail, "will-change", key=key, entry=entry,
-                     prepare=prepare_app, op=install_app) if not owned else
+                     prepare=prepare_app, op=install_app) if state != "after" else
                 Item("markdown-viewer", "install-app", app, "handler app present", "already-done", key=key))
-    current = default_handler(app) if owned else None
+    current = default_handler(env)
     if current == MARKDOWN_BUNDLE_ID:
         default_item = Item("markdown-viewer", "set-default", app, "Rex Markdown is the default Markdown app",
                             settled(journal.owned(hkey, env)), key=hkey)
+    elif chosen:
+        default_item = Item("markdown-viewer", "set-default", app, "Rex Markdown was the default Markdown app after install",
+                            "satisfied-by-user", "kept: the default Markdown app was changed since install; choose "
+                            "Rex Markdown for .md files in Finder's Get Info to use it again", key=hkey)
     else:
         default_item = Item("markdown-viewer", "set-default", app, "make Rex Markdown the default app for Markdown "
                             "files; the previous default is recorded and restored by uninstall", "will-change", key=hkey,

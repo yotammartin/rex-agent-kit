@@ -8,6 +8,6 @@ if [[ ! -x $bin || $src -nt $bin ]]; then
   mkdir -p "$(dirname "$bin")"
   chmod 700 "$(dirname "$bin")"
   echo "Building rex-mdview…"
-  swiftc -O "$src" -o "$bin" || { echo "rex-mdview: build failed" >&2; read -r -n 1; exit 1; }
+  swiftc -O "$src" -o "$bin" || { echo "rex-mdview: build failed" >&2; exit 1; }
 fi
 exec "$bin" "$@"

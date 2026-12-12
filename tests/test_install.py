@@ -54,6 +54,7 @@ cat > "$out" <<'BINARY'
 case "$1" in
   --default-handler) cat "$FAKE_STATE/handler" 2>/dev/null; exit 0;;
   --set-default) echo "set-default $2" >> "$FAKE_LOG"
+                 [ -n "$FAKE_SET_DEFAULT_FAIL" ] && exit 1
                  case " $FAKE_GONE " in *" $2 "*) exit 3;; esac
                  echo "$2" > "$FAKE_STATE/handler"; exit 0;;
 esac
@@ -61,7 +62,7 @@ BINARY
 chmod +x "$out"
 """
 FAKE_CODESIGN = '#!/bin/sh\necho "codesign $*" >> "$FAKE_LOG"\n'
-FAKE_LSREGISTER = '#!/bin/sh\necho "lsregister $*" >> "$FAKE_LOG"\n'
+FAKE_LSREGISTER = '#!/bin/sh\necho "lsregister $*" >> "$FAKE_LOG"\n[ -n "$FAKE_LSREGISTER_FAIL" ] && exit 1\nexit 0\n'
 VENDOR = {"type": "command", "command": "/bin/sh -c 'rex --autostart=false __internal session-start --agent claude "
                                         "--feature-session-naming=false 2>/dev/null || true'", "timeout": 5}
 USER_HOOK = {"type": "command", "command": "my-own-hook"}
@@ -734,7 +735,8 @@ class MarkdownViewer(InstallCase):
         self.assertEqual(self.default(), "dev.rex-agent-kit.markdown")
         self.assertIn(f"lsregister -f {self.app}", self.calls())
         self.assertEqual({i["status"] for i in self.plan("--only=markdown-viewer")}, {"already-done"})
-        again, journal = self.install("markdown-viewer"), self.journal.read_text()
+        journal = self.journal.read_text()
+        again = self.install("markdown-viewer")
         self.assertEqual((again.returncode, self.journal.read_text()), (0, journal))
         self.assertEqual(self.calls().count("set-default dev.rex-agent-kit.markdown"), 1)
 
@@ -759,14 +761,67 @@ class MarkdownViewer(InstallCase):
         self.assertFalse(self.app.exists())
         self.assertFalse(self.journal.exists())
 
-    def test_a_default_changed_since_install_is_left_alone(self):
+    def test_a_default_changed_since_install_is_left_alone_but_the_app_is_still_cleaned_up(self):
         self.assertEqual(self.install("markdown-viewer").returncode, 0)
         self.handler.write_text("com.example.other\n")
         statuses = {(i["action"]): i["status"] for i in json.loads(self.kit("uninstall", "--plan").stdout)}
-        self.assertEqual(statuses, {"remove-handler": "conflict", "remove-tree": "will-change"})
+        self.assertEqual(statuses, {"remove-handler": "will-change", "remove-tree": "will-change"})
         self.assertEqual(self.kit("uninstall", "--yes").returncode, 0)
         self.assertEqual(self.default(), "com.example.other")
+        self.assertIn(f"lsregister -u {self.app}", self.calls())
         self.assertFalse(self.app.exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_uninstall_unregisters_the_app_when_the_previous_default_was_already_restored(self):
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        self.handler.write_text(self.PREVIOUS + "\n")
+        self.assertEqual(self.kit("uninstall", "--yes").returncode, 0)
+        self.assertIn(f"lsregister -u {self.app}", self.calls())
+        self.assertFalse(self.journal.exists())
+
+    def test_uninstall_without_the_cached_helper_rebuilds_it_instead_of_guessing(self):
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        shutil.rmtree(self.home / "Library/Caches/rex-agent-kit")
+        self.assertEqual(self.kit("uninstall", "--yes").returncode, 0)
+        self.assertEqual(self.default(), self.PREVIOUS)
+        self.assertFalse(self.journal.exists())
+
+    def test_a_plan_never_runs_the_installed_app(self):
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        marker = self.fake / "ran"
+        binary = self.app / "Contents/MacOS/rex-markdown"
+        binary.write_text(f"#!/bin/sh\ntouch {marker}\necho dev.rex-agent-kit.markdown\n")
+        binary.chmod(0o755)
+        statuses = {i["action"]: i["status"] for i in self.plan("--only=markdown-viewer")}
+        self.assertEqual(statuses["install-app"], "conflict")
+        self.assertEqual({i["action"]: i["status"] for i in json.loads(self.kit("uninstall", "--plan").stdout)}["remove-tree"],
+                         "conflict")
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.install("markdown-viewer").returncode, 1)
+        self.assertFalse(marker.exists())
+
+    def test_a_deleted_app_is_planned_for_reinstall_and_keeps_its_fallback(self):
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        shutil.rmtree(self.app)
+        self.assertEqual(self.statuses("markdown-viewer")[("install-app", "Rex Markdown.app")], "will-change")
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        self.assertEqual(self.app_info()["RexAgentKitFallbackBundleID"], self.PREVIOUS)
+
+    def test_rerunning_install_keeps_a_default_the_user_chose_and_the_restore_record(self):
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        self.handler.write_text("com.example.other\n")
+        statuses = {i["action"]: i["status"] for i in self.plan("--only=markdown-viewer")}
+        self.assertEqual(statuses["set-default"], "satisfied-by-user")
+        journal = self.journal.read_text()
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        self.assertEqual((self.default(), self.journal.read_text()), ("com.example.other", journal))
+        self.assertEqual(self.app_info()["RexAgentKitFallbackBundleID"], self.PREVIOUS)
+        self.assertEqual(self.calls().count("set-default dev.rex-agent-kit.markdown"), 1)
+
+    def test_the_app_declares_the_markdown_type_it_opens(self):
+        self.assertEqual(self.install("markdown-viewer").returncode, 0)
+        declared = [t["UTTypeIdentifier"] for t in self.app_info()["UTImportedTypeDeclarations"]]
+        self.assertEqual(declared, ["net.daringfireball.markdown"])
 
     def test_a_foreign_app_or_a_missing_rex_is_a_conflict(self):
         self.write(self.app / "Contents/Info.plist", "mine")
@@ -777,13 +832,28 @@ class MarkdownViewer(InstallCase):
         statuses = self.kit("install", "--plan", "--only=markdown-viewer", extra={"FAKE_NOT_REX": "1"})
         self.assertEqual({i["status"] for i in json.loads(statuses.stdout)}, {"conflict"})
 
-    def test_a_failed_default_switch_is_reported_and_resumable(self):
-        broken = (self.fake / "bin/swiftc").read_text().replace('echo "$2" > "$FAKE_STATE/handler"; exit 0', "exit 1")
-        (self.fake / "bin/swiftc").write_text(broken)
-        result = self.install("markdown-viewer")
+    def test_a_failed_default_switch_is_reported_and_a_rerun_finishes_it(self):
+        result = self.install("markdown-viewer", extra={"FAKE_SET_DEFAULT_FAIL": "1"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("could not make Rex Markdown the default", result.stderr)
+        self.assertIn("rerun", result.stderr)
         self.assertEqual(self.default(), self.PREVIOUS)
+        resumed = self.install("markdown-viewer")
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(self.default(), "dev.rex-agent-kit.markdown")
+        self.assertEqual({i["status"] for i in self.plan("--only=markdown-viewer")}, {"already-done"})
+        self.assertEqual(self.kit("uninstall", "--yes").returncode, 0)
+        self.assertEqual(self.default(), self.PREVIOUS)
+
+    def test_a_failed_registration_is_retried_not_skipped(self):
+        failed = self.install("markdown-viewer", extra={"FAKE_LSREGISTER_FAIL": "1"})
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("lsregister could not register", failed.stderr)
+        self.assertFalse(self.app.exists())
+        resumed = self.install("markdown-viewer")
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(self.calls().count(f"lsregister -f {self.app}"), 2)
+        self.assertEqual(self.default(), "dev.rex-agent-kit.markdown")
 
     def test_doctor_reports_the_feature_and_whether_qlmarkdown_is_there(self):
         def doctor():
@@ -797,5 +867,72 @@ class MarkdownViewer(InstallCase):
         self.write(self.home / "Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli", "")
         (self.home / "Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli").chmod(0o755)
         self.assertEqual(doctor()["qlmarkdown"]["status"], "ok")
+        (self.home / "Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli").chmod(0o644)
+        self.assertEqual(doctor()["qlmarkdown"]["status"], "warn")
         self.handler.write_text("com.example.other\n")
         self.assertEqual(doctor()["markdown-viewer"]["status"], "warn")
+
+
+FAKE_OPENER_REX = """#!/bin/sh
+case "$1 $2 $3" in
+  "api call target.resolve") echo '{"results":[{"status":"resolved","target":{"block_id":"b1"}}]}';;
+  "api call session.view") echo '{"windows":[{"layers":[{"kind":"tiled","blocks":[{"block_id":"b1"}],"layout":{"block_id":"b1","rect":[0,0,1,1]}}]}]}';;
+  split*) mkdir -p "$FAKE_STATE/splits"; n=$(ls "$FAKE_STATE/splits" | wc -l)
+          printf '%s\\0' "$@" > "$FAKE_STATE/splits/$n"; echo '{"block_ids":["b'$n'"]}';;
+esac
+"""
+
+
+class MarkdownOpener(InstallCase):
+    def setUp(self):
+        super().setUp()
+        self.env["REX_AGENT_KIT_APP_DIRS"] = str(self.home / "Applications")
+        (self.fake / "bin/rex").write_text(FAKE_OPENER_REX)
+        self.write(self.home / ".local/bin/osascript", "#!/bin/sh\necho rex://session:s1\n").chmod(0o755)
+        self.opener = REPO / "markdown-viewer/rex-md-open"
+
+    def open_files(self, *files):
+        result = subprocess.run([str(self.opener), *map(str, files)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        folder = self.fake / "state/splits"
+        return [p.read_bytes().decode().split("\0")[:-1] for p in sorted(folder.iterdir(), key=lambda p: int(p.name))]
+
+    def with_qlmarkdown(self):
+        cli = self.write(self.home / "Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli", "")
+        cli.chmod(0o755)
+
+    def test_each_file_gets_its_own_pane_with_its_exact_path_and_directory(self):
+        self.with_qlmarkdown()
+        odd = self.home / "dir with\nnewline" / "a b é.md"
+        plain = self.home / "notes" / "two.md"
+        first, second = self.open_files(odd, plain)
+        self.assertEqual(first[:5], ["split", "-b", "b1", "-c", str(odd.parent)])
+        self.assertEqual(second[:5], ["split", "-b", "b1", "-c", str(plain.parent)])
+        self.assertEqual((first[-1], second[-1]), (str(odd), str(plain)))
+        self.assertEqual(first[-3], os.path.normpath(REPO / "markdown-viewer/rex-mdview"))
+
+    def test_without_a_runnable_qlmarkdown_the_pane_shows_the_file_with_rex_md(self):
+        for state in ("missing", "not executable"):
+            with self.subTest(state):
+                shutil.rmtree(self.fake / "state/splits", ignore_errors=True)
+                if state != "missing":
+                    self.with_qlmarkdown()
+                    (self.home / "Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli").chmod(0o644)
+                (split,) = self.open_files(self.home / "x.md")
+                self.assertEqual(os.path.normpath(split[-3]), str(REPO / "bin/rex-md"))
+
+    def test_a_viewer_that_cannot_start_falls_back_to_rex_md_in_the_same_pane(self):
+        self.with_qlmarkdown()
+        (split,) = self.open_files(self.home / "x.md")
+        viewer, fallback = self.write(self.fake / "viewer", "#!/bin/sh\nexit 1\n"), self.fake / "fallback"
+        self.write(fallback, '#!/bin/sh\necho "fallback got $1"\n')
+        for path in (viewer, fallback):
+            path.chmod(0o755)
+        script, args = split[split.index("-c", split.index("-c") + 1) + 1], split[-4:]
+        self.assertEqual(args[0], "sh")
+        shown = subprocess.run(["/bin/sh", "-c", script, "sh", str(viewer), str(fallback), "a b.md"], capture_output=True, text=True)
+        self.assertEqual(shown.stdout, "fallback got a b.md\n")
+        ran = self.write(self.fake / "viewer-ok", "#!/bin/sh\necho viewer ok\n")
+        ran.chmod(0o755)
+        shown = subprocess.run(["/bin/sh", "-c", script, "sh", str(ran), str(fallback), "a b.md"], capture_output=True, text=True)
+        self.assertEqual(shown.stdout, "viewer ok\n")

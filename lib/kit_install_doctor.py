@@ -150,16 +150,19 @@ def markdown_viewer_checks(env, journal):
     if not journal.owned(f"markdown-viewer:{env.markdown_app}", env):
         return [check("markdown-viewer", "info", "not installed", "optional: `rex-agent-kit install --only=markdown-viewer`")]
     out = []
-    current = default_handler(env.markdown_app)
-    if current == MARKDOWN_BUNDLE_ID:
+    current = default_handler(env)
+    if current is None:
+        out.append(check("markdown-viewer", "warn", "the default Markdown app could not be read (the kit's handler helper "
+                         "is not built)", "`rex-agent-kit uninstall` rebuilds it and gives Markdown back to your previous app"))
+    elif current == MARKDOWN_BUNDLE_ID:
         out.append(check("markdown-viewer", "ok", f"{env.markdown_app} is the default app for Markdown"))
     else:
         out.append(check("markdown-viewer", "warn", f"{env.markdown_app} is installed but "
                          + (f"{current} is" if current else "another app is") + " the default app for Markdown",
-                         "rerun `rex-agent-kit install --only=markdown-viewer --yes`"))
+                         "choose Rex Markdown for .md files in Finder's Get Info, or run `rex-agent-kit uninstall` and install again"))
     if qlmarkdown(env) is None:
-        out.append(check("qlmarkdown", "warn", "QLMarkdown is not installed; a ⌘-clicked Markdown path opens in glow "
-                         "(or less) instead of the rendered preview",
+        out.append(check("qlmarkdown", "warn", "QLMarkdown is not installed, or its converter is not executable; a ⌘-clicked "
+                         "Markdown path opens in glow (or less) instead of the rendered preview",
                          "`brew install --cask qlmarkdown`, or get it from https://github.com/sbarex/QLMarkdown"))
     elif not shutil.which("swiftc"):
         out.append(check("qlmarkdown", "warn", "QLMarkdown is installed but swiftc is not, so the preview can't be built",

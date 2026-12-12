@@ -9,7 +9,9 @@ import AppKit
 import UniformTypeIdentifiers
 
 let rexBundleID = "com.superlogical.rex"
-let markdownType = UTType("net.daringfireball.markdown")!
+// Info.plist imports this type, but the helper runs outside the bundle and a Mac may not know it yet.
+let markdownType = UTType("net.daringfireball.markdown")
+    ?? UTType(importedAs: "net.daringfireball.markdown", conformingTo: .plainText)
 
 func plistString(_ key: String) -> String? {
     Bundle.main.object(forInfoDictionaryKey: key) as? String
@@ -61,23 +63,39 @@ final class Delegate: NSObject, NSApplicationDelegate {
         do { try process.run() } catch { openInFallback(urls) }
     }
 
-    /// The app that was the default at install, else any other app that opens Markdown.
-    func fallbackApp() -> URL? {
+    /// The app that was the default at install first, then every other app that opens Markdown.
+    func fallbackApps() -> [URL] {
         let workspace = NSWorkspace.shared
-        if let identifier = plistString("RexAgentKitFallbackBundleID"),
-           let url = workspace.urlForApplication(withBundleIdentifier: identifier) { return url }
-        return workspace.urlsForApplications(toOpen: markdownType)
-            .first { Bundle(url: $0)?.bundleIdentifier != Bundle.main.bundleIdentifier }
+        var apps = plistString("RexAgentKitFallbackBundleID")
+            .flatMap { workspace.urlForApplication(withBundleIdentifier: $0) }.map { [$0] } ?? []
+        for url in workspace.urlsForApplications(toOpen: markdownType)
+        where Bundle(url: url)?.bundleIdentifier != Bundle.main.bundleIdentifier && !apps.contains(url) {
+            apps.append(url)
+        }
+        return apps
     }
 
     func openInFallback(_ urls: [URL]) {
-        guard let app = fallbackApp() else {
-            NSApp.terminate(nil)
-            return
+        open(urls, using: fallbackApps()[...])
+    }
+
+    func open(_ urls: [URL], using apps: ArraySlice<URL>) {
+        guard let app = apps.first else { return report(urls) }
+        NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            DispatchQueue.main.async {
+                if error == nil { NSApp.terminate(nil) } else { self.open(urls, using: apps.dropFirst()) }
+            }
         }
-        NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, _ in
-            DispatchQueue.main.async { NSApp.terminate(nil) }
-        }
+    }
+
+    func report(_ urls: [URL]) {
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Rex Markdown could not open the file"
+        alert.informativeText = "No app that opens Markdown accepted:\n" + urls.map(\.path).joined(separator: "\n")
+        alert.runModal()
+        NSApp.terminate(nil)
     }
 }
 

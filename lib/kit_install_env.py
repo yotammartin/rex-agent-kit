@@ -36,6 +36,7 @@ class Env:
         self.claude_dir = self.home / ".claude"
         self.plist = self.home / "Library/LaunchAgents" / (LABEL + ".plist")
         self.markdown_app = self.home / "Applications/Rex Markdown.app"
+        self.cache = self.home / "Library/Caches/rex-agent-kit"
         self.lsregister = os.environ.get("REX_AGENT_KIT_LSREGISTER") or (
             "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
         self.scratch = []
@@ -215,10 +216,32 @@ def loaded_job(env):
     return "ours" if f"path = {env.plist}" in lines and arguments == keeper_arguments(env) else "foreign"
 
 
-def default_handler(app):
-    """Bundle id of the app that opens Markdown ('' for none), asked of the handler app's own binary; None when that
-    can't run."""
-    result = run([str(app / "Contents/MacOS/rex-markdown"), "--default-handler"])
+def handler_tool(env, build=False):
+    """The kit's own build of markdown-viewer/handler.swift in the cache, used to read and change the default Markdown
+    app, so no planning or restoring step runs code from the installed bundle. None when it isn't built (and, with
+    build, can't be)."""
+    source, binary = env.root / "markdown-viewer/handler.swift", env.cache / "rex-markdown-handler"
+    fresh = binary.is_file() and binary.stat().st_mtime >= source.stat().st_mtime
+    if fresh or (binary.is_file() and not build):
+        return binary
+    if not build:
+        return None
+    env.cache.mkdir(parents=True, exist_ok=True)
+    env.cache.chmod(0o700)
+    staged = binary.with_name(f"{binary.name}.{os.getpid()}")
+    built = run(["swiftc", "-O", str(source), "-o", str(staged)])
+    if built is None or built.returncode != 0:
+        staged.unlink(missing_ok=True)
+        raise Fail("building the Markdown handler helper failed: " + ((built.stderr or built.stdout).strip() if built
+                                                                       else "swiftc did not run"))
+    os.replace(staged, binary)
+    return binary
+
+
+def default_handler(env):
+    """Bundle id of the app that opens Markdown ('' for none); None when the helper isn't built or can't run."""
+    tool = handler_tool(env)
+    result = run([str(tool), "--default-handler"]) if tool else None
     return result.stdout.strip() if result and result.returncode == 0 else None
 
 
@@ -257,9 +280,7 @@ def observe(entry, env):
             return "other"
         return {0: "before", 1: "after"}.get(count, "other")
     if kind == "handler":
-        if not (path / "Contents/MacOS/rex-markdown").is_file():
-            return "before"
-        current = default_handler(path)
+        current = default_handler(env)
         if current == MARKDOWN_BUNDLE_ID:
             return "after"
         return "before" if current is not None and current == (entry["previous"] or "") else "other"

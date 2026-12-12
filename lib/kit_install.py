@@ -7,7 +7,8 @@ import shutil
 import sys
 
 import kit_settings
-from kit_install_env import FEATURES, LABEL, Env, Fail, Journal, Lock, atomic_write, observe, read_raw, remove_dirs
+from kit_install_env import FEATURES, LABEL, MARKDOWN_BUNDLE_ID, Env, Fail, Journal, Lock, atomic_write, default_handler
+from kit_install_env import handler_tool, observe, read_raw, remove_dirs
 from kit_install_env import run, secret_env_keys
 from kit_install_features import PLANNERS, Item, find_rex, launchctl, read_settings, remove_hook
 
@@ -137,14 +138,21 @@ def remove_block(entry, env):
 
 
 def remove_handler(entry, env):
-    """Give Markdown back to the app that was the default before install; exit 3 means that app is gone."""
-    app = Path(entry["path"])
-    if entry["previous"]:
-        result = run([str(app / "Contents/MacOS/rex-markdown"), "--set-default", entry["previous"]])
-        if result is None or result.returncode not in (0, 3):
-            raise Fail(f"could not make {entry['previous']} the default Markdown app again: "
-                       + ((result.stderr or result.stdout).strip() if result else "the handler app did not run"))
+    """Give Markdown back to the app that was the default before install, unless the default is no longer this app
+    (checked just before the change; exit 3 means the previous app is gone). The app is unregistered either way."""
+    app, failure = Path(entry["path"]), None
+    try:
+        tool = handler_tool(env, build=True)
+        if default_handler(env) == MARKDOWN_BUNDLE_ID and entry["previous"]:
+            result = run([str(tool), "--set-default", entry["previous"]])
+            if result is None or result.returncode not in (0, 3):
+                failure = (f"could not make {entry['previous']} the default Markdown app again: "
+                           + ((result.stderr or result.stdout).strip() if result else "the handler helper did not run"))
+    except Fail as error:
+        failure = str(error)
     run([env.lsregister, "-u", str(app)])
+    if failure:
+        raise Fail(failure)
 
 
 REMOVERS = {"handler": remove_handler, "block": remove_block, "hook": remove_hook,
@@ -161,11 +169,15 @@ def plan_uninstall(env, journal):
         item = Item(entry["feature"], "remove-" + entry["kind"], entry["path"], entry.get("event", ""), "will-change",
                     key=entry["key"], entry=entry, op=lambda e=entry: REMOVERS[e["kind"]](e, env))
         if state == "before":
-            item.status, item.op = "already-done", None
+            item.status = "already-done"
+            if entry["kind"] != "handler":
+                item.op = None
         elif entry["kind"] == "hook" and secret_env_keys(read_settings(Path(entry["path"]))[0]):
             item.status, item.op = "conflict", None
             item.next = (f"{entry['path']} now keeps credentials in its env block, so the kit leaves it alone; remove "
                          "its handlers by hand (and move the credentials to your shell environment or the Keychain)")
+        elif state == "other" and entry["kind"] == "handler":
+            item.next = "kept: the default Markdown app was changed since install; only the app is unregistered"
         elif state == "other" and entry.get("keep_edited"):
             item.status, item.op, item.next = "satisfied-by-user", None, "kept: you edited it since install"
         elif state == "other":

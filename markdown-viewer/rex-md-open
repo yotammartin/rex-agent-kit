@@ -8,9 +8,13 @@ unset REX_BLOCK REX_SESSION
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 rex=${REX_CLI:-$(command -v rex || true)}
 [[ -x $rex ]] || { echo "rex-md-open: no rex command" >&2; exit 1; }
-viewer=$here/rex-mdview
-[[ -x /Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli ||
-  -x $HOME/Applications/QLMarkdown.app/Contents/Resources/qlmarkdown_cli ]] || viewer=$here/../bin/rex-md
+fallback=$here/../bin/rex-md
+# The folders searched are those of the installer's doctor check ($REX_AGENT_KIT_APP_DIRS replaces them).
+viewer=$fallback
+IFS=: read -r -a app_dirs <<<"${REX_AGENT_KIT_APP_DIRS-/Applications:$HOME/Applications}"
+for dir in "${app_dirs[@]}"; do
+  [[ -x $dir/QLMarkdown.app/Contents/Resources/qlmarkdown_cli ]] && viewer=$here/rex-mdview
+done
 session=$(osascript -e 'tell application "Rex" to get id of current session')
 session=${session##*/}
 [[ $session == session:* ]] || { echo "rex-md-open: Rex shows no session" >&2; exit 1; }
@@ -49,8 +53,16 @@ print("-b", block)
 ' "$block")
 [[ ${#placement[@]} -gt 0 ]] || { echo "rex-md-open: could not read the session layout" >&2; exit 1; }
 opened=""
+# The viewer quits with an error when it can't start (no Accessibility access, no Rex window); the pane then shows the
+# file with rex-md instead of closing on an empty pane. Parameter expansion, not dirname, keeps a newline ending the
+# directory name.
 for file in "$@"; do
-  opened=$("$rex" split "${placement[@]}" -c "$(dirname "$file")" --json -- env "PATH=$PATH" "REX_CLI=$rex" "$viewer" "$file" |
+  directory=${file%/*}
+  [[ $file == */* ]] || directory=.
+  [[ -n $directory ]] || directory=/
+  # shellcheck disable=SC2016 # the $1..$3 belong to the inner shell
+  opened=$("$rex" split "${placement[@]}" -c "$directory" --json -- env "PATH=$PATH" "REX_CLI=$rex" \
+    /bin/sh -c '"$1" "$3" || exec "$2" "$3"' sh "$viewer" "$fallback" "$file" |
     python3 -I -c 'import json,sys; print(json.load(sys.stdin)["block_ids"][0])')
   echo "$opened"
 done
