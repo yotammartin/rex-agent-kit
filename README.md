@@ -5,7 +5,9 @@
 Multi-agent workspaces for the [Rex](https://www.superlogical.com/rex) terminal: Claude Code, Codex, Gemini and Copilot
 tabs, child agents with a live panel, and the keys to move between them.
 
-<!-- demo video: TODO -->
+
+https://github.com/user-attachments/assets/9ce3e710-755e-4a09-b727-0f3ae4efeaf8
+
 
 Not affiliated with or endorsed by Superlogical; Rex is a trademark of its owner.
 
