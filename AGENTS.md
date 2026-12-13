@@ -49,7 +49,8 @@ Run children for bounded tasks whose result you need; each is a full agent sessi
 - **Watch:** right after spawning, run `rex-watch`: in a background monitor if you have one, else `rex-watch --once`,
   which exits after the first batch of changes and remembers it. One line per change: `blocked` (it needs someone: a
   prompt, a modal, an error), `working … resumed`, `done` (its turn ended), `gone`, then `all N children stopped`.
-  Waiting on children one by one misses the others. `rex-watch` never answers a prompt: on `blocked`, read the child
+  Waiting on children one by one misses the others. Add `--wait-shells` when a child's job is a long background
+  watch, so its idle-with-shells turn end doesn't count as stopped. `rex-watch` never answers a prompt: on `blocked`, read the child
   (`rex capture -b <block> --trim | tail -n 200`) and tell the user, or ask them, unless they told you what to answer.
 - **Wait on one:** `rex-wait [--next] <child> [seconds]`. Use `--next` after messaging a child that already finished a
   turn. Exits 0 on done, idle or blocked, 1 on timeout, 3 when gone.

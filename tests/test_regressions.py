@@ -659,6 +659,27 @@ class Watch(unittest.TestCase):
         with self.states([{self.A: "working", self.B: "blocked"}, {}, {}, {self.A: "done"}]):
             self.assertEqual(self.run_watch(once=True), ["kid-a [000001] done (claude-code, turn 1)"])
 
+    def test_unknown_option_is_refused_instead_of_read_as_the_parent(self):
+        with patch.object(sys, "argv", ["rex-watch", "--approve"]), patch("sys.stderr") as err, \
+             self.assertRaises(SystemExit) as stop:
+            self.watch.main()
+        self.assertIn("--wait-shells", str(stop.exception))
+        self.assertIn("unknown option --approve", "".join(c.args[0] for c in err.write.call_args_list))
+
+    def test_wait_shells_keeps_a_child_with_background_shells_from_counting_as_stopped(self):
+        shells = ["claude-code", "turn 1", "waiting: 1 shell still running"]
+        answers = iter([("idle", shells, ["done", 1])] * 3 + [("gone", ["exit 0"], ["gone"])])
+        kids = [{"label": "kid-a", "block": self.A, "started": rex_agents.now_ms()}]
+        with patch.object(self.watch, "children_of", return_value=kids), \
+             patch.object(self.watch, "child_state", side_effect=lambda block: next(answers)), \
+             patch("builtins.print") as output:
+            self.watch.watch("block:parent", False, None, wait_shells=True)
+        self.assertEqual([c.args[0] for c in output.call_args_list], [
+            "kid-a [000001] idle (claude-code, turn 1, waiting: 1 shell still running)",
+            "kid-a [000001] gone (exit 0)",
+            "all 1 children stopped",
+        ])
+
     def test_child_gone_before_the_watch_started_is_left_out(self):
         old = [{"label": "old", "block": self.A, "started": 1}, {"label": "new", "block": self.B,
                                                                    "started": rex_agents.now_ms()}]
