@@ -41,8 +41,9 @@
   "panel": {"width": 0.28},
   "features": {"workspace_keeper": true, "claude_hooks": true},
   "credentials": {
-    "_comment": "Credentials come from your environment. To load one from the macOS Keychain instead, set the Keychain item name per agent here (when the agent's variable is unset).",
-    "keychain": {"claude": "", "codex": "", "gemini": "", "copilot": ""}
+    "_comment": "Credentials come from your environment. To load one from the macOS Keychain instead, set the Keychain item name per agent here (when the agent's variable is unset). `env` maps any other variable an agent's tools need (an MCP server's token) to a Keychain item, read for every agent when that variable is unset.",
+    "keychain": {"claude": "", "codex": "", "gemini": "", "copilot": ""},
+    "env": {}
   },
   "keys": {}
 }

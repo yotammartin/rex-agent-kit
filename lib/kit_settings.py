@@ -8,7 +8,7 @@ usage: kit_settings.py publish   merged runtime options as JSON on stdin; writes
        kit_settings.py show      the effective settings as JSON
        kit_settings.py check     exit 1 with a recovery command when settings.json is unreadable or incompatible
 """
-import copy, fcntl, json, os, sys, tempfile
+import copy, fcntl, json, os, re, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +19,7 @@ STRING_LISTS = ("repo_roots", "workspaces")
 KINDS = ("claude", "codex", "gemini", "copilot")
 PRICED = ("claude", "codex", "gemini")
 PRICE_FIELDS = ("input", "output", "cache_read", "cache_write")
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class SettingsError(ValueError):
@@ -122,12 +123,19 @@ def validate(options):
         if not isinstance(value, bool):
             _fail(f"features.{feature}", "expected true or false")
     credentials = options.get("credentials", {})
-    _check_map("credentials", credentials, ("keychain",))
+    _check_map("credentials", credentials, ("keychain", "env"))
     keychain = credentials.get("keychain", {})
     _check_map("credentials.keychain", keychain, KINDS)
     for kind, item in keychain.items():
         if not isinstance(item, str):
             _fail(f"credentials.keychain.{kind}", "expected a Keychain item name")
+    env = credentials.get("env", {})
+    _check_map("credentials.env", env)
+    for variable, item in env.items():
+        if not ENV_NAME.fullmatch(variable):
+            _fail(f"credentials.env.{variable}", "expected an environment variable name (letters, digits, _)")
+        if not (isinstance(item, str) and item):
+            _fail(f"credentials.env.{variable}", "expected a Keychain item name")
     keys = options.get("keys", {})
     _check_map("keys", keys)
     for name, key in keys.items():

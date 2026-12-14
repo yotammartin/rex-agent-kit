@@ -15,7 +15,8 @@ What the launcher adds:
               settings such as its permissions) are passed the same way when set. A trailing prompt becomes -i.
   copilot     runs the GitHub Copilot CLI. A trailing prompt becomes -i. Not recorded for Agent History.
 A credential comes from the agent's usual environment variable. When it is unset and settings name a Keychain item
-(`credentials.keychain.<kind>`), the item is read into that variable for this process only.
+(`credentials.keychain.<kind>`), the item is read into that variable for this process only. `credentials.env` does
+the same, for every kind, for other variables the agent's tools read (an MCP server's token).
 In a Rex terminal each launch and the conversation it settles on are recorded in <state>/launches.jsonl under $REX_BLOCK.
 Example: rex-agent claude --model haiku "say hi"
 """
@@ -209,7 +210,11 @@ def with_defaults(kind, args, model, effort):
 
 
 def load_keychain_credential(kind, item):
-    variables = CREDENTIAL_VARIABLES[kind]
+    load_keychain_variable(CREDENTIAL_VARIABLES[kind], item)
+
+
+def load_keychain_variable(variables, item):
+    """Reads Keychain `item` into variables[0] when none of `variables` is set."""
     if not item or any(os.environ.get(variable) for variable in variables):
         return
     found = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", item, "-w"], capture_output=True, text=True)
@@ -265,6 +270,8 @@ def main():
         rest = take_launch_args(rest[1])
     settings = kit_settings.load()
     load_keychain_credential(kind, settings["credentials"]["keychain"][kind])
+    for variable, item in settings["credentials"]["env"].items():
+        load_keychain_variable((variable,), item)
     argv, env, session = build_command(kind, rest, settings, block)
     if block and kind != "copilot" and rest not in INFO_FLAGS:
         pid = os.getpid()

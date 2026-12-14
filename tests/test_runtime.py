@@ -196,6 +196,26 @@ class Launcher(Kit):
         result = self.run_tool("rex-agent", "claude", env={"ANTHROPIC_API_KEY": "from-env"})
         self.assertEqual(result.stdout.splitlines()[1], "from-env")
 
+    def test_extra_environment_credentials_load_from_the_keychain_only_when_unset(self):
+        module = load("rex-agent")
+        found = subprocess.CompletedProcess([], 0, "token\n", "")
+        with patch.object(module.subprocess, "run", return_value=found) as security:
+            with patch.dict(os.environ, {"MCP_TOKEN": "from-env"}):
+                module.load_keychain_variable(("MCP_TOKEN",), "mcp-item")
+                self.assertEqual(os.environ["MCP_TOKEN"], "from-env")
+            security.assert_not_called()
+            with patch.dict(os.environ, {"MCP_TOKEN": ""}):
+                module.load_keychain_variable(("MCP_TOKEN",), "mcp-item")
+                self.assertEqual(os.environ["MCP_TOKEN"], "token")
+        self.assertEqual(security.call_args[0][0][-3:], ["-s", "mcp-item", "-w"])
+
+    def test_configured_extra_variables_reach_every_agent(self):
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            kit_settings.publish({"credentials": {"env": {"MCP_TOKEN": "mcp-item"}}})
+        self.executable("codex", '#!/bin/sh\nprintf "%s\\n" "$0" "$MCP_TOKEN"\n')
+        result = self.run_tool("rex-agent", "codex", env={"MCP_TOKEN": "from-env"})
+        self.assertEqual(result.stdout.splitlines()[1], "from-env")
+
     def test_gemini_and_copilot_print_prompts_stay_non_interactive(self):
         self.assertEqual(self.launch("gemini", "-p", "hello")[-2:], ["-p", "hello"])
         copilot = self.launch("copilot", "-p", "hello")

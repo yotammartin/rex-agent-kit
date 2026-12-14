@@ -42,7 +42,9 @@ class Settings(unittest.TestCase):
         for options, where in [({"nope": 1}, "options.nope"), ({"repo_roots": "x"}, "repo_roots"),
                                ({"agents": {"claude": {"model": 3}}}, "agents.claude.model"),
                                ({"panel": {"width": 2}}, "panel.width"), ({"features": {"workspace_keeper": 1}}, "features"),
-                               ({"keys": {"x": True}}, "keys.x"), ({"prices": {"claude": {"m": {"input": -1}}}}, "prices")]:
+                               ({"keys": {"x": True}}, "keys.x"), ({"prices": {"claude": {"m": {"input": -1}}}}, "prices"),
+                               ({"credentials": {"env": {"BAD-NAME": "item"}}}, "credentials.env.BAD-NAME"),
+                               ({"credentials": {"env": {"TOKEN": ""}}}, "credentials.env.TOKEN")]:
             with self.assertRaisesRegex(kit_settings.SettingsError, where):
                 kit_settings.validate(options)
 
@@ -128,7 +130,7 @@ local K = require("rex-agent-kit").setup()
   agents = { claude = { model = "sonnet", effort = "low" }, codex = { model = "", effort = "high" } },
   prices = { codex = { ["gpt-6.2-sol"] = { input = 2, output = 10, cache_read = 0.1, cache_write = 2.5 } } },
   panel = { width = 0.3 }, features = { workspace_keeper = true, claude_hooks = true },
-  credentials = { keychain = { claude = "item" } }, keys = { new_claude = "alt+cmd+1", new_codex = false },
+  credentials = { keychain = { claude = "item" }, env = { MCP_TOKEN = "mcp-item" } }, keys = { new_claude = "alt+cmd+1", new_codex = false },
 }'''
 
     def check(self, options, tail="", env=None, loader=None):
@@ -159,9 +161,11 @@ local K = require("rex-agent-kit").setup()
         self.assertEqual(published["agents"]["claude"], {"model": "sonnet", "effort": "low"})
         self.assertEqual(published["agents"]["gemini"]["model"], "gemini-4-neon")
         self.assertEqual(published["keys"]["new_codex"], False)
+        self.assertEqual(published["credentials"]["env"], {"MCP_TOKEN": "mcp-item"})
 
     def test_a_bad_option_or_unknown_key_name_fails_the_load(self):
-        for options in ('return { repo_roots = "x" }', 'return { keys = { bogus = "a" } }'):
+        for options in ('return { repo_roots = "x" }', 'return { keys = { bogus = "a" } }',
+                        'return { credentials = { env = { ["BAD-NAME"] = "item" } } }'):
             result = self.check(options)
             self.assertEqual(result.returncode, 1)
             self.assertIn("rex-agent-kit:", result.stdout)

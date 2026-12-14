@@ -61,6 +61,10 @@ return {
 --     gemini = "",
 --     copilot = "",
 --   },
+--   -- Any other variable the agents' tools read (an MCP server's token): name = Keychain item, read when unset
+--   env = {
+--     -- MY_MCP_TOKEN = "my-mcp-token",
+--   },
 -- },
 -- override name = "cmd+shift+k" to remap, or false to unbind
 -- keys = {},

@@ -121,11 +121,21 @@ local function validate(options, defaults, binding_names)
     end
   end
   if options.credentials ~= nil then
-    check_map("credentials", options.credentials, { keychain = true })
+    check_map("credentials", options.credentials, { keychain = true, env = true })
     if options.credentials.keychain ~= nil then
       check_map("credentials.keychain", options.credentials.keychain, KINDS)
       for kind, item in pairs(options.credentials.keychain) do
         if type(item) ~= "string" then fail("credentials.keychain." .. kind, "expected a Keychain item name") end
+      end
+    end
+    if options.credentials.env ~= nil then
+      check_map("credentials.env", options.credentials.env)
+      for variable, item in pairs(options.credentials.env) do
+        local path = "credentials.env." .. tostring(variable)
+        if type(variable) ~= "string" or not variable:match("^[%a_][%w_]*$") then
+          fail(path, "expected an environment variable name (letters, digits, _)")
+        end
+        if type(item) ~= "string" or item == "" then fail(path, "expected a Keychain item name") end
       end
     end
   end

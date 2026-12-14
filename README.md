@@ -94,6 +94,7 @@ the kit's tools read them (the kit's actions also do this on first use). Until t
 | `prices.<claude\|codex\|gemini>.<model>.{input, output, cache_read, cache_write}` | a list-price table in `defaults.json` | The panel's cost estimates, in USD per 1M tokens; each rate from 0 to 10000. Estimates only. |
 | `panel.width` | `0.28` | Fraction of the parent's pane the panel takes, from 0.1 to 0.6. |
 | `credentials.keychain.<kind>` | `""` for each | Name of a macOS Keychain item to read into the agent's key variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`), only when that variable is unset. Empty reads nothing. |
+| `credentials.env.<VARIABLE>` | `{}` | Keychain item to read into any other environment variable, for every agent, only when it is unset: `{ MY_MCP_TOKEN = "my-mcp-token" }`. Agents started by Rex don't run your shell profile, so a variable your profile exports (an MCP server's token) is otherwise missing. |
 | `keys.<name>` | `{}` | `"cmd+shift+k"` remaps a binding, `false` unbinds it. Names: [docs/keys.md](docs/keys.md). |
 | `features.workspace_keeper`, `features.claude_hooks` | `true` | Off switches for the keeper and the Claude hooks. Each only runs once installed with `rex-agent-kit install`; set `false` to pause it without uninstalling. |
 
