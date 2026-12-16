@@ -35,7 +35,8 @@ class Isolation(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.state = self.root / "state"
-        self.env = {**os.environ, "HOME": str(self.root), "XDG_STATE_HOME": str(self.state), "REX_BLOCK": BLOCK}
+        self.env = {**os.environ, "HOME": str(self.root), "XDG_STATE_HOME": str(self.state), "REX_BLOCK": BLOCK,
+                    "CLAUDE_CODE_ENTRYPOINT": "cli"}
 
     def publish(self, options):
         subprocess.run([sys.executable, REPO / "lib/kit_settings.py", "publish"], input=json.dumps(options), text=True,
@@ -51,6 +52,18 @@ class Isolation(unittest.TestCase):
         self.assertFalse(log.exists())
         before = subprocess.run([hook, "--session-start"], input="bad json", text=True, env=self.env, check=True)
         self.assertEqual(before.returncode, 0)
+        subprocess.run([hook, "--session-start"], input=payload, text=True, env=self.env, check=True)
+        self.assertEqual(json.loads(log.read_text())["terminal"], BLOCK)
+
+    def test_claude_hook_skips_headless_runs_started_in_the_terminal(self):
+        self.publish({"features": {"claude_hooks": True}})
+        payload = json.dumps({"session_id": SID})
+        hook = REPO / "bin/rex-claude-hook"
+        log = self.state / "rex-agent-kit/launches.jsonl"
+        headless = {**self.env, "CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}
+        done = subprocess.run([hook, "--session-start"], input=payload, text=True, env=headless, capture_output=True)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        self.assertFalse(log.exists())
         subprocess.run([hook, "--session-start"], input=payload, text=True, env=self.env, check=True)
         self.assertEqual(json.loads(log.read_text())["terminal"], BLOCK)
 

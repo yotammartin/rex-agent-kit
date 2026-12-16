@@ -2,7 +2,9 @@
 """usage: rex-claude-hook --stop | --session-start    (Claude Code hooks; `rex-agent-kit install` adds them to ~/.claude/settings.json)
 
 --session-start: in a Rex terminal, records the conversation Claude runs (on start, --resume and /resume) in
-the kit's launches.jsonl keyed by $REX_BLOCK, for Agent History and rex-context.
+the kit's launches.jsonl keyed by $REX_BLOCK, for Agent History and rex-context. A headless run started inside the
+terminal (`claude -p` or the Agent SDK from the tab's shell, CLAUDE_CODE_ENTRYPOINT `sdk-*`) is not recorded: it is not
+the tab's conversation.
 --stop:
 
 In a Rex terminal, Claude Code ends a turn that left a background shell running still reporting `working`
@@ -52,6 +54,9 @@ def turn_idle(block, tty):
 
 
 def session_start(block):
+    if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
+        sys.stdin.read()  # a headless child run (claude -p) from the tab's shell, not the tab's conversation
+        return
     try:
         payload = json.load(sys.stdin)
     except ValueError:
