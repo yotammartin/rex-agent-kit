@@ -192,6 +192,7 @@ STARTUP_MODALS = (
     ("antigravity", "trust this folder", "Trust this folder?", "Yes, I trust this folder"),
     ("antigravity", "trust this folder", "Do you trust the contents of this project?", "Yes, I trust this folder"),
     ("claude-code", "trust this folder", "trust this folder", "Yes, I trust this folder"),  # after agy's: same option
+    ("claude-code", "enable MCP servers", "Select any you wish to enable.", "Enable selected"),  # the plural dialog
 )
 STARTUP_IDS = {"startup/hooks": "Hooks need review"}  # msg for a sub-record that has none (Codex 0.174)
 MENU_LINE = re.compile(r"^[\s│┃|>›❯▶●○◯*-]*(?:\d+[.)]\s*)?(?P<text>.*?)[\s│┃|]*$")

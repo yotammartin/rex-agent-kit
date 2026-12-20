@@ -547,6 +547,17 @@ CLAUDE_TRUST = """ Accessing workspace:
    Yes, I trust this folder
  Enter to confirm · Esc to cancel
 """
+CLAUDE_MCP = """────────────────────────────────────────────────────────────────────────────────
+  6 new MCP servers found in this project
+  Select any you wish to enable.
+  MCP servers may execute code or access system resources. All tool calls
+  require approval. Learn more in the MCP documentation.
+  ❯ [✔] clickup
+    [✔] coralogix
+  ↓ [✔] beta
+       Enable selected
+  space to select · esc to reject all
+"""
 AGY_TRUST = """Accessing workspace:
 /private/tmp/trustprobe
 Do you trust the contents of this project?
@@ -562,6 +573,7 @@ class StartupModals(unittest.TestCase):
         self.assertEqual(rex_agents.screen_modal(CODEX_HOOKS), ("codex", "Hooks need review"))
         self.assertEqual(rex_agents.screen_modal(CLAUDE_TRUST), ("claude-code", "trust this folder"))
         self.assertEqual(rex_agents.screen_modal(AGY_TRUST), ("antigravity", "trust this folder"))
+        self.assertEqual(rex_agents.screen_modal(CLAUDE_MCP), ("claude-code", "enable MCP servers"))
 
     def test_text_quoting_a_modal_is_not_a_modal(self):
         quoted = "⏺ Codex stops at Hooks need review until you pick Trust all and continue.\n› \n"
