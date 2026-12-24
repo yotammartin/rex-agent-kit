@@ -133,6 +133,17 @@ class Spawn(Kit):
         self.assertEqual(json.loads(result.stdout)[0]["label"], "fixer")
 
 
+class Snapshot(Kit):
+    def test_each_recorded_session_is_named_because_a_rex_script_reads_only_one(self):
+        self.state.mkdir(parents=True)
+        (self.state / "children.json").write_text(json.dumps(
+            {BLOCK: {"session": "session:OTHER", "children": [{"block": CHILD, "label": "fixer", "name": "fixer"}]}}))
+        self.run_tool("rex-children", BLOCK)
+        script = str(REPO / "lib/block_snapshot.lua")
+        reads = [call for call in self.calls() if script in call]
+        self.assertEqual([call[1:5] for call in reads], [["do", "-s", "session:OTHER", script]])
+
+
 class Hide(Kit):
     def test_hiding_a_shown_child_detaches_it_with_no_keeper_running(self):
         self.state.mkdir(parents=True)

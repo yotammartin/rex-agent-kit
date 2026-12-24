@@ -128,15 +128,34 @@ def agent_status(block, screen=True, records=None):
     return with_screen_modal(block, record) if screen else record
 
 
+def recorded_sessions():
+    """{block: session} for every parent and child rex-spawn recorded."""
+    sessions = {}
+    for parent, entry in read_children().items():
+        for block in [parent, *(child.get("block") for child in entry.get("children", []))]:
+            if block and entry.get("session"):
+                sessions[block] = entry["session"]
+    return sessions
+
+
 def block_snapshot(blocks):
     """{block: {"session", "window", "records", "title", "status_failed"}} for the open ones among `blocks`, in one
-    server round trip (lib/block_snapshot.lua) instead of three CLI calls per block; a block missing from it is gone."""
-    blocks = sorted(set(blocks))
-    if not blocks:
-        return {}
+    server round trip per session (lib/block_snapshot.lua) instead of three CLI calls per block; a block missing from
+    it is gone. A `rex do` script reads only the session it runs in, so each session is named with -s."""
+    hints, by_session = recorded_sessions(), {}
+    for block in sorted(set(blocks)):
+        by_session.setdefault(hints.get(block, ""), []).append(block)
     script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "block_snapshot.lua")
-    found = json.loads(rex("do", script, "--json", "--args", json.dumps({"blocks": blocks})) or "{}").get("blocks")
-    return found if isinstance(found, dict) else {}  # Lua sends an empty table as []
+    found = {}
+    for session, wanted in by_session.items():
+        target = ["-s", session] if session else []
+        try:
+            reply = rex("do", *target, script, "--json", "--args", json.dumps({"blocks": wanted}))
+        except Gone:  # the session closed, and its blocks with it
+            continue
+        listed = json.loads(reply or "{}").get("blocks")
+        found.update(listed if isinstance(listed, dict) else {})  # Lua sends an empty table as []
+    return found
 
 
 def process_status(block):
