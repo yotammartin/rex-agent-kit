@@ -4,10 +4,10 @@
   "workspaces": [],
   "new_menu_entries": [],
   "agents": {
-    "claude": {"model": "opus", "effort": "high"},
-    "codex": {"model": "gpt-6.2-sol", "effort": "high"},
-    "gemini": {"model": "gemini-4-neon", "effort": "high", "settings_file": ""},
-    "copilot": {"model": "grok-4.7", "effort": "high"}
+    "claude": {"model": "", "effort": ""},
+    "codex": {"model": "", "effort": ""},
+    "gemini": {"model": "", "effort": "", "settings_file": ""},
+    "copilot": {"model": "", "effort": ""}
   },
   "_prices": "Estimates only, USD per 1M tokens at list price, used for the sub-agents panel's cost column. Override in setup. Claude cache writes are priced at 1.25x (5 min) and 2x (1 h) of input.",
   "prices": {
@@ -41,9 +41,10 @@
   "panel": {"width": 0.28},
   "features": {"workspace_keeper": true, "claude_hooks": true},
   "credentials": {
-    "_comment": "Credentials come from your environment. To load one from the macOS Keychain instead, set the Keychain item name per agent here (when the agent's variable is unset). `env` maps any other variable an agent's tools need (an MCP server's token) to a Keychain item, read for every agent when that variable is unset.",
+    "_comment": "Credentials come from your environment. To load one from the macOS Keychain instead, set the Keychain item name per agent here (when the agent's variable is unset). `env` maps any other variable an agent's tools need (an MCP server's token) to a Keychain item, read for every agent when that variable is unset. `env_file` names a shell file of `export NAME=value` lines, read for every agent the same way.",
     "keychain": {"claude": "", "codex": "", "gemini": "", "copilot": ""},
-    "env": {}
+    "env": {},
+    "env_file": ""
   },
   "keys": {}
 }

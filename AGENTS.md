@@ -27,7 +27,9 @@ The rule: change nothing the user didn't approve. The installer is built for tha
 5. Apply only their choice: `rex-agent-kit install --yes --only=<their features>` (comma-separated, no spaces). It
    refuses `--yes` without `--only`, and changes nothing when the plan has a conflict. Re-running is safe.
 6. Options go in `~/.config/rex/rex-agent-kit.lua` (a Lua file returning a table; the README lists every option). Ask
-   the user for `repo_roots` and `workspaces` rather than guessing, and edit only what they tell you.
+   the user for `repo_roots` and `workspaces` rather than guessing, and edit only what they tell you. Ask too which
+   model and effort each installed agent should start with (`agents.<kind>`): suggest `opus`/`medium` for Claude and
+   the agent's own default for the others. The kit sets none unasked.
 7. Run `rex config reload`, then `rex-agent-kit publish`, then `rex-agent-kit doctor`. Report every `warn` and
    `problem` with its fix. Remote Control must be on in the Rex app for actions that drive the app; the user turns
    that on, and it is not yours to toggle.

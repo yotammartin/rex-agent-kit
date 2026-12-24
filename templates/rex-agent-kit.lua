@@ -5,11 +5,12 @@ return {
 -- repo_roots = {},
 -- folders seeded as workspaces once, e.g. { "~/Code/my-project" }
 -- workspaces = {},
+-- model and effort each agent starts with; unset keeps the agent's own default
 -- agents = {
---   claude = { model = "opus", effort = "high" },
---   codex = { model = "gpt-6.2-sol", effort = "high" },
---   gemini = { model = "gemini-4-neon", effort = "high", settings_file = "" },  -- a JSON file of agy settings, e.g. its permissions
---   copilot = { model = "grok-4.7", effort = "high" },
+--   claude = { model = "opus", effort = "medium" },
+--   codex = { model = "", effort = "" },
+--   gemini = { model = "", effort = "", settings_file = "" },  -- a JSON file of agy settings, e.g. its permissions
+--   copilot = { model = "", effort = "" },
 -- },
 -- extra entries in the New menu (the default is cmd+n): a title and the program to run (with arguments) in a new tab
 -- new_menu_entries = {
@@ -65,6 +66,8 @@ return {
 --   env = {
 --     -- MY_MCP_TOKEN = "my-mcp-token",
 --   },
+--   -- A shell file of `export NAME=value` lines every agent gets. Agents started by Rex don't read your shell profile.
+--   env_file = "",
 -- },
 -- override name = "cmd+shift+k" to remap, or false to unbind
 -- keys = {},

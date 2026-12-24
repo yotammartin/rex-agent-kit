@@ -23,7 +23,7 @@ class Options(unittest.TestCase):
         self.assertEqual((defaults["new_menu_entries"], defaults["agents"]["gemini"]["settings_file"]), ([], ""))
         merged = kit_settings.effective({**ENTRIES, "agents": {"gemini": {"settings_file": "~/agy.json"}}})
         self.assertEqual(merged["new_menu_entries"], ENTRIES["new_menu_entries"])
-        self.assertEqual(merged["agents"]["gemini"], {"model": "gemini-4-neon", "effort": "high", "settings_file": "~/agy.json"})
+        self.assertEqual(merged["agents"]["gemini"], {"model": "", "effort": "", "settings_file": "~/agy.json"})
         self.assertEqual(kit_settings.effective({"new_menu_entries": {}})["new_menu_entries"], [])
 
     def test_bad_entries_and_a_settings_file_on_another_agent_name_the_key(self):

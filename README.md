@@ -17,7 +17,7 @@ Not affiliated with or endorsed by Superlogical; Rex is a trademark of its owner
   Workspace…" (⌘N, then Workspace…) offers git repos found under your `repo_roots`, or takes a typed path. With the
   optional workspace keeper, a workspace whose last tab closes is recreated in place.
 - **New agent tabs.** ⌘⇧C Claude Code, ⌘⇧X Codex, ⌘⇧G Gemini (Antigravity CLI, `agy`), ⌘⇧K GitHub Copilot CLI. Each
-  starts with the default model and effort from your options. Each agent keeps its own account, config and approval
+  starts with the model and effort from your options, or its own default. Each agent keeps its own account, config and approval
   mode: the kit never answers a prompt or turns on an auto mode.
 - **Child agents.** An agent runs `rex-spawn <name> <agent> "<task>"` and gets a hidden child: it runs in the
   parent's session but in no tab. Children can spawn children. `rex-watch` reports when any of them needs you or
@@ -90,11 +90,12 @@ the kit's tools read them (the kit's actions also do this on first use). Until t
 | `workspaces` | `{}` | Folders seeded as workspaces once, the first time `rex-workspaces ensure` or `watch` runs. After that `rex-workspaces add` and `rm` own the list. |
 | `agents.gemini.settings_file` | `""` | Path (`~/` allowed) to a JSON file of agy settings, such as `agentMode` and `permissions`, passed to every Gemini launch (the tabs and `rex-spawn`) through `--settings`. The kit's status line, and the Gemini API provider when `GEMINI_API_KEY` is set, are laid over it. Empty passes none, so agy keeps your own permissions. |
 | `new_menu_entries` | `{}` | Extra entries in the New menu (⌘N), after the agents: a list of `{ title = "…", command = { "~/bin/program", "arg" } }`. Picking one opens a tab running that command in the workspace's folder (else the focused pane's). The program isn't checked when the config loads, and a leading `~/` is your home. |
-| `agents.<kind>.model`, `.effort` | claude `opus`/`high`, codex `gpt-6.2-sol`/`high`, gemini `gemini-4-neon`/`high`, copilot `grok-4.7`/`high` | Passed to the agent unless you pass your own flag or resume a conversation. An empty string leaves the agent's own default. |
+| `agents.<kind>.model`, `.effort` | `""` (the agent's own default) | Passed to the agent unless you pass your own flag or resume a conversation. The interactive installer asks for them when it creates the options file, suggesting `opus`/`medium` for Claude. |
 | `prices.<claude\|codex\|gemini>.<model>.{input, output, cache_read, cache_write}` | a list-price table in `defaults.json` | The panel's cost estimates, in USD per 1M tokens; each rate from 0 to 10000. Estimates only. |
 | `panel.width` | `0.28` | Fraction of the parent's pane the panel takes, from 0.1 to 0.6. |
 | `credentials.keychain.<kind>` | `""` for each | Name of a macOS Keychain item to read into the agent's key variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`), only when that variable is unset. Empty reads nothing. |
 | `credentials.env.<VARIABLE>` | `{}` | Keychain item to read into any other environment variable, for every agent, only when it is unset: `{ MY_MCP_TOKEN = "my-mcp-token" }`. Agents started by Rex don't run your shell profile, so a variable your profile exports (an MCP server's token) is otherwise missing. |
+| `credentials.env_file` | `""` | A shell file (path from `/` or `~/`) of `export NAME=value` lines, read with `/bin/sh` for every agent; variables already set win. For tokens your shell profile would normally load, such as an MCP server's. The agent doesn't start if the file is missing. |
 | `keys.<name>` | `{}` | `"cmd+shift+k"` remaps a binding, `false` unbinds it. Names: [docs/keys.md](docs/keys.md). |
 | `features.workspace_keeper`, `features.claude_hooks` | `true` | Off switches for the keeper and the Claude hooks. Each only runs once installed with `rex-agent-kit install`; set `false` to pause it without uninstalling. |
 

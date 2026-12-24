@@ -179,6 +179,11 @@ def agent_checks(env):
         path = report.get(kind)
         out.append(check(kind, "ok", path) if path else check(kind, "info", f"{kind} agent not found",
                    report["problems"][kind]))
+    env_file = kit_settings.load()["credentials"]["env_file"]
+    if env_file:
+        out.append(check("env-file", "ok", env_file) if os.path.isfile(os.path.expanduser(env_file)) else
+                   check("env-file", "problem", f"credentials.env_file {env_file} does not exist; agents won't start",
+                         "create the file, or clear the option and `rex config reload`"))
     glow = shutil.which("glow")
     out.append(check("glow", "ok", glow) if glow else
                check("glow", "info", "glow not on PATH; markdown opens in less", "optional: `brew install glow`"))

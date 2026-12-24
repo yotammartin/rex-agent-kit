@@ -182,11 +182,24 @@ def plan_block(env, journal, block, path, key):
     return Item("init", "insert-block", path, detail, "will-change", key=key, entry=entry, op=op)
 
 
+def options_text(template, agent_choices):
+    """The options file: the template, with an `agents` table for the choices that aren't the agent's own default."""
+    rows = []
+    for kind, fields in agent_choices.items():
+        values = ", ".join(f'{name} = "{value}"' for name, value in fields.items() if value)
+        if values:
+            rows.append(f"    {kind} = {{ {values} }},\n")
+    if not rows:
+        return template
+    return template.replace("return {\n", "return {\n  agents = {\n" + "".join(rows) + "  },\n", 1)
+
+
 def plan_options(env, journal):
     path, key = env.options_path, f"init:{env.options_path}"
     if path.exists() or path.is_symlink():
         return Item("init", "create-file", path, "options file present", settled(journal.owned(key, env)), key=key)
-    data = (env.root / "templates/rex-agent-kit.lua").read_bytes()
+    data = options_text((env.root / "templates/rex-agent-kit.lua").read_text(encoding="utf-8"),
+                        env.agent_choices).encode()
     entry = {"key": key, "feature": "init", "kind": "file", "path": str(path), "before": None, "after": sha(data),
              "keep_edited": True, "created_dirs": missing_dirs(path.parent)}
 
@@ -194,7 +207,8 @@ def plan_options(env, journal):
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(path, data)
 
-    return Item("init", "create-file", path, "every option, commented out", "will-change", key=key, entry=entry, op=op)
+    detail = "every option, commented out" + (", except your agents' model and effort" if env.agent_choices else "")
+    return Item("init", "create-file", path, detail, "will-change", key=key, entry=entry, op=op)
 
 
 # cli

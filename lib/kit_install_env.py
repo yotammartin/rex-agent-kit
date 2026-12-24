@@ -41,6 +41,7 @@ class Env:
             "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
         self.scratch = []
         self.backups = {}
+        self.agent_choices = {}  # {kind: {"model", "effort"}} answered at install, written into a new options file
         self.stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
 
     def scratch_dir(self):

@@ -403,6 +403,23 @@ class Safety(InstallCase):
                 entry["status"] = status
         self.journal.write_text(json.dumps(data))
 
+    def test_interactive_install_asks_each_agents_model_and_writes_only_the_answers(self):
+        def question(text):
+            if text.startswith("Install"):
+                return "y" if " init?" in text else "n"
+            return {"claude model": "", "claude effort": "", "codex effort": "low"}.get(
+                text.split(" [")[0], "")
+        answers = iter(['x"', ""])
+        def once(text):
+            return next(answers, "") if text.startswith("codex model") else question(text)
+        with patch("sys.stdin", SimpleNamespace(isatty=lambda: True)), patch("builtins.input", side_effect=once), \
+                patch("kit_env.agent_binary", side_effect=lambda kind, env=None: kind):
+            self.assertEqual(self.inproc("install", "--only=init"), 0)
+        options = (self.config / "rex-agent-kit.lua").read_text()
+        self.assertIn('claude = { model = "opus", effort = "medium" },', options)
+        self.assertIn('codex = { effort = "low" },', options)
+        self.assertNotIn("gemini = { model", options.split("-- repo_roots")[0])
+
     def test_declined_uninstall_takes_no_lock_and_settles_nothing(self):
         self.assertEqual(self.install("init,cli").returncode, 0)
         self.set_status("cli", "pending")

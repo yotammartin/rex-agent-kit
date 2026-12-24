@@ -3,9 +3,11 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
+import kit_env
 import kit_settings
 from kit_install_env import FEATURES, LABEL, MARKDOWN_BUNDLE_ID, Env, Fail, Journal, Lock, atomic_write, default_handler
 from kit_install_env import handler_tool, observe, read_raw, remove_dirs
@@ -64,6 +66,34 @@ def confirm_features(args, items, question):
     return chosen
 
 
+SUGGESTED = {"claude": {"model": "opus", "effort": "medium"}}
+CHOICE = re.compile(r"[A-Za-z0-9._:/ ()\[\]-]*")
+
+
+def ask_value(label, suggested):
+    hint = f" [{suggested}, `-` for the agent's own]" if suggested else " [the agent's own]"
+    while True:
+        answer = input(f"{label}{hint}: ").strip()
+        if answer == "-":
+            return ""
+        if CHOICE.fullmatch(answer):
+            return answer or suggested
+        print("letters, digits, spaces and . _ : / ( ) [ ] - only")
+
+
+def ask_agents():
+    """The model and effort to start each installed agent with; empty leaves the agent's own default."""
+    choices = {}
+    for kind in kit_env.AGENT_COMMANDS:
+        try:
+            kit_env.agent_binary(kind)
+        except kit_env.MissingExecutable:
+            continue
+        suggested = SUGGESTED.get(kind, {})
+        choices[kind] = {name: ask_value(f"{kind} {name}", suggested.get(name, "")) for name in ("model", "effort")}
+    return choices
+
+
 def execute(env, journal, item):
     entry = dict(item.entry, status="pending")
     old = journal.get(entry["key"])
@@ -117,6 +147,8 @@ def cmd_install(args, env):
         chosen = [f for f in features if any(i.feature == f and i.status == "will-change" for i in items)]
     else:
         chosen = confirm_features(args, items, "Install")
+        if "init" in chosen and not env.options_path.exists():
+            env.agent_choices = ask_agents()
     if chosen or (args.yes and Journal(env).pending(features)):
         apply_install(env, features if args.yes else chosen)
     final = plan_install(env, Journal(env), features)

@@ -26,7 +26,7 @@ class Settings(unittest.TestCase):
         defaults = kit_settings.load()
         self.assertEqual(defaults, kit_settings.defaults())
         self.assertEqual((defaults["repo_roots"], defaults["workspaces"]), ([], []))
-        self.assertEqual(defaults["agents"]["copilot"], {"model": "grok-4.7", "effort": "high"})
+        self.assertEqual({(a["model"], a["effort"]) for a in defaults["agents"].values()}, {("", "")})
         self.assertEqual(defaults["features"], {"workspace_keeper": True, "claude_hooks": True})
         self.assertFalse(any(key.startswith("_") for key in defaults))
 
@@ -34,14 +34,15 @@ class Settings(unittest.TestCase):
         merged = kit_settings.effective({"repo_roots": ["~/Code"], "agents": {"claude": {"model": "sonnet"}},
                                          "keys": {"new_codex": False}})
         self.assertEqual(merged["repo_roots"], ["~/Code"])
-        self.assertEqual(merged["agents"]["claude"], {"model": "sonnet", "effort": "high"})
-        self.assertEqual(merged["agents"]["codex"]["model"], "gpt-6.2-sol")
+        self.assertEqual(merged["agents"]["claude"], {"model": "sonnet", "effort": ""})
+        self.assertEqual(merged["agents"]["codex"]["model"], "")
         self.assertIs(merged["keys"]["new_codex"], False)
 
     def test_bad_options_name_the_key(self):
         for options, where in [({"nope": 1}, "options.nope"), ({"repo_roots": "x"}, "repo_roots"),
                                ({"agents": {"claude": {"model": 3}}}, "agents.claude.model"),
-                               ({"panel": {"width": 2}}, "panel.width"), ({"features": {"workspace_keeper": 1}}, "features"),
+                               ({"panel": {"width": 2}}, "panel.width"),
+                               ({"credentials": {"env_file": "relative.sh"}}, "credentials.env_file"), ({"features": {"workspace_keeper": 1}}, "features"),
                                ({"keys": {"x": True}}, "keys.x"), ({"prices": {"claude": {"m": {"input": -1}}}}, "prices"),
                                ({"credentials": {"env": {"BAD-NAME": "item"}}}, "credentials.env.BAD-NAME"),
                                ({"credentials": {"env": {"TOKEN": ""}}}, "credentials.env.TOKEN")]:
@@ -130,7 +131,7 @@ local K = require("rex-agent-kit").setup()
   agents = { claude = { model = "sonnet", effort = "low" }, codex = { model = "", effort = "high" } },
   prices = { codex = { ["gpt-6.2-sol"] = { input = 2, output = 10, cache_read = 0.1, cache_write = 2.5 } } },
   panel = { width = 0.3 }, features = { workspace_keeper = true, claude_hooks = true },
-  credentials = { keychain = { claude = "item" }, env = { MCP_TOKEN = "mcp-item" } }, keys = { new_claude = "alt+cmd+1", new_codex = false },
+  credentials = { keychain = { claude = "item" }, env = { MCP_TOKEN = "mcp-item" }, env_file = "~/tokens.sh" }, keys = { new_claude = "alt+cmd+1", new_codex = false },
 }'''
 
     def check(self, options, tail="", env=None, loader=None):
@@ -159,7 +160,7 @@ local K = require("rex-agent-kit").setup()
         published = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("error: JSON:"))[12:])
         self.assertEqual(kit_settings.effective(published), kit_settings.effective(json.loads(json.dumps(published))))
         self.assertEqual(published["agents"]["claude"], {"model": "sonnet", "effort": "low"})
-        self.assertEqual(published["agents"]["gemini"]["model"], "gemini-4-neon")
+        self.assertEqual(published["agents"]["gemini"]["model"], "")
         self.assertEqual(published["keys"]["new_codex"], False)
         self.assertEqual(published["credentials"]["env"], {"MCP_TOKEN": "mcp-item"})
 
