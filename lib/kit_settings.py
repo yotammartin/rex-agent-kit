@@ -123,10 +123,7 @@ def validate(options):
         if not isinstance(value, bool):
             _fail(f"features.{feature}", "expected true or false")
     credentials = options.get("credentials", {})
-    _check_map("credentials", credentials, ("keychain", "env", "env_file"))
-    env_file = credentials.get("env_file", "")
-    if not isinstance(env_file, str) or (env_file and not env_file.startswith(("/", "~/"))):
-        _fail("credentials.env_file", "expected a path starting with / or ~/, or empty")
+    _check_map("credentials", credentials, ("keychain", "env"))
     keychain = credentials.get("keychain", {})
     _check_map("credentials.keychain", keychain, KINDS)
     for kind, item in keychain.items():

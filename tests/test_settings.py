@@ -41,8 +41,7 @@ class Settings(unittest.TestCase):
     def test_bad_options_name_the_key(self):
         for options, where in [({"nope": 1}, "options.nope"), ({"repo_roots": "x"}, "repo_roots"),
                                ({"agents": {"claude": {"model": 3}}}, "agents.claude.model"),
-                               ({"panel": {"width": 2}}, "panel.width"),
-                               ({"credentials": {"env_file": "relative.sh"}}, "credentials.env_file"), ({"features": {"workspace_keeper": 1}}, "features"),
+                               ({"panel": {"width": 2}}, "panel.width"), ({"features": {"workspace_keeper": 1}}, "features"),
                                ({"keys": {"x": True}}, "keys.x"), ({"prices": {"claude": {"m": {"input": -1}}}}, "prices"),
                                ({"credentials": {"env": {"BAD-NAME": "item"}}}, "credentials.env.BAD-NAME"),
                                ({"credentials": {"env": {"TOKEN": ""}}}, "credentials.env.TOKEN")]:
@@ -131,7 +130,7 @@ local K = require("rex-agent-kit").setup()
   agents = { claude = { model = "sonnet", effort = "low" }, codex = { model = "", effort = "high" } },
   prices = { codex = { ["gpt-6.2-sol"] = { input = 2, output = 10, cache_read = 0.1, cache_write = 2.5 } } },
   panel = { width = 0.3 }, features = { workspace_keeper = true, claude_hooks = true },
-  credentials = { keychain = { claude = "item" }, env = { MCP_TOKEN = "mcp-item" }, env_file = "~/tokens.sh" }, keys = { new_claude = "alt+cmd+1", new_codex = false },
+  credentials = { keychain = { claude = "item" }, env = { MCP_TOKEN = "mcp-item" } }, keys = { new_claude = "alt+cmd+1", new_codex = false },
 }'''
 
     def check(self, options, tail="", env=None, loader=None):

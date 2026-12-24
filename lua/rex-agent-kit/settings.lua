@@ -121,12 +121,7 @@ local function validate(options, defaults, binding_names)
     end
   end
   if options.credentials ~= nil then
-    check_map("credentials", options.credentials, { keychain = true, env = true, env_file = true })
-    local env_file = options.credentials.env_file
-    if env_file ~= nil and (type(env_file) ~= "string"
-        or env_file ~= "" and env_file:sub(1, 1) ~= "/" and env_file:sub(1, 2) ~= "~/") then
-      fail("credentials.env_file", "expected a path starting with / or ~/, or empty")
-    end
+    check_map("credentials", options.credentials, { keychain = true, env = true })
     if options.credentials.keychain ~= nil then
       check_map("credentials.keychain", options.credentials.keychain, KINDS)
       for kind, item in pairs(options.credentials.keychain) do

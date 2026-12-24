@@ -181,19 +181,6 @@ class Launcher(Kit):
         self.assertEqual(self.launch("claude", "hello")[2:], ["hello"])
         self.assertEqual(self.launch("codex", "fix it"), ["--no-daemon", "fix it"])
 
-    def test_the_env_file_fills_only_unset_variables_in_every_agent(self):
-        env_file = self.root / "tokens.sh"
-        env_file.write_text('export FROM_FILE="file token"\nexport ALREADY=file\n')
-        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
-            kit_settings.publish({"credentials": {"env_file": str(env_file)}})
-        self.executable("codex", '#!/bin/sh\nprintf "%s\\n" "$0" "$FROM_FILE" "$ALREADY"\n')
-        result = self.run_tool("rex-agent", "codex", env={"ALREADY": "from-env"})
-        self.assertEqual(result.stdout.splitlines()[1:], ["file token", "from-env"])
-        env_file.unlink()
-        missing = self.run_tool("rex-agent", "codex")
-        self.assertNotEqual(missing.returncode, 0)
-        self.assertIn("credentials.env_file", missing.stderr)
-
     def test_codex_adds_model_effort_and_no_daemon(self):
         self.configure({"codex": {"model": "gpt-6.2-sol", "effort": "high"}})
         self.assertEqual(self.launch("codex", "fix it"), ["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=high",

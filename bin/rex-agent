@@ -224,23 +224,6 @@ def load_keychain_variable(variables, item):
     os.environ[variables[0]] = found.stdout.strip()
 
 
-def load_env_file(path):
-    """Reads the variables the shell file at `path` exports into the environment, keeping the ones already set."""
-    if not path:
-        return
-    full = os.path.expanduser(path)
-    if not os.path.isfile(full):
-        sys.exit(f"rex-agent: credentials.env_file {path!r} does not exist; create it or clear the option")
-    found = subprocess.run(["/bin/sh", "-c", '. "$1" >/dev/null && /usr/bin/env -0', "sh", full],
-                           capture_output=True, text=True, errors="surrogateescape")
-    if found.returncode != 0:
-        sys.exit(f"rex-agent: could not load credentials.env_file {path!r}: {found.stderr.strip()}")
-    for entry in found.stdout.split("\0"):
-        name, separator, value = entry.partition("=")
-        if separator and name not in ("_", "PWD", "OLDPWD", "SHLVL") and not os.environ.get(name):
-            os.environ[name] = value
-
-
 def build_command(kind, args, settings, block):
     """(argv, env, session) for the agent: `args` with defaults, session ids and the prompt flag applied."""
     env = dict(os.environ)
@@ -286,7 +269,6 @@ def main():
     if rest[:1] == ["--launch-file"] and len(rest) == 2:
         rest = take_launch_args(rest[1])
     settings = kit_settings.load()
-    load_env_file(settings["credentials"]["env_file"])
     load_keychain_credential(kind, settings["credentials"]["keychain"][kind])
     for variable, item in settings["credentials"]["env"].items():
         load_keychain_variable((variable,), item)

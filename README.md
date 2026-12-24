@@ -95,7 +95,6 @@ the kit's tools read them (the kit's actions also do this on first use). Until t
 | `panel.width` | `0.28` | Fraction of the parent's pane the panel takes, from 0.1 to 0.6. |
 | `credentials.keychain.<kind>` | `""` for each | Name of a macOS Keychain item to read into the agent's key variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`), only when that variable is unset. Empty reads nothing. |
 | `credentials.env.<VARIABLE>` | `{}` | Keychain item to read into any other environment variable, for every agent, only when it is unset: `{ MY_MCP_TOKEN = "my-mcp-token" }`. Agents started by Rex don't run your shell profile, so a variable your profile exports (an MCP server's token) is otherwise missing. |
-| `credentials.env_file` | `""` | A shell file (path from `/` or `~/`) of `export NAME=value` lines, read with `/bin/sh` for every agent; variables already set win. For tokens your shell profile would normally load, such as an MCP server's. The agent doesn't start if the file is missing. |
 | `keys.<name>` | `{}` | `"cmd+shift+k"` remaps a binding, `false` unbinds it. Names: [docs/keys.md](docs/keys.md). |
 | `features.workspace_keeper`, `features.claude_hooks` | `true` | Off switches for the keeper and the Claude hooks. Each only runs once installed with `rex-agent-kit install`; set `false` to pause it without uninstalling. |
 

@@ -66,8 +66,6 @@ return {
 --   env = {
 --     -- MY_MCP_TOKEN = "my-mcp-token",
 --   },
---   -- A shell file of `export NAME=value` lines every agent gets. Agents started by Rex don't read your shell profile.
---   env_file = "",
 -- },
 -- override name = "cmd+shift+k" to remap, or false to unbind
 -- keys = {},
