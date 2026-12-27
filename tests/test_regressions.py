@@ -638,6 +638,7 @@ class Watch(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.watch.WATCH = temp.name
+        self.children_of = self.watch.children_of
         self.watch.POLL = 0
         kids = [{"label": "kid-a", "block": self.A, "started": rex_agents.now_ms()},
                 {"label": "kid-b", "block": self.B, "started": rex_agents.now_ms()}]
@@ -711,6 +712,11 @@ class Watch(unittest.TestCase):
         with patch.object(self.watch, "children_of", return_value=old), \
              self.states([{self.A: "gone", self.B: "done"}]):
             self.assertEqual(self.run_watch(), ["new [000002] done (claude-code, turn 1)", "all 2 children stopped"])
+
+    def test_a_listed_view_that_is_no_agent_is_not_watched(self):
+        kids = [{"label": "kid", "block": self.A}, {"label": "view", "block": self.B, "watch": False}]
+        with patch.object(self.watch, "read_children", return_value={"block:parent": {"children": kids}}):
+            self.assertEqual(self.children_of("block:parent"), kids[:1])
 
     def test_status_messages_never_reach_the_output_or_the_dedupe_memory(self):
         secret = "request failed: Authorization: Bearer sk-live-123"

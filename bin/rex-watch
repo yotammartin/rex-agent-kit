@@ -90,7 +90,8 @@ def child_state(block):
 
 def children_of(parent):
     entry = read_children().get(parent) or {}
-    return [c for c in entry.get("children", []) if c.get("block")]
+    # A listed view that is no agent (`"watch": false`) has no turns, and its first line would wake the parent for nothing.
+    return [c for c in entry.get("children", []) if c.get("block") and c.get("watch") is not False]
 
 
 def shells_running(parts):
