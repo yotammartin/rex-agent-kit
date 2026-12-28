@@ -118,7 +118,11 @@ function M.install(K)
       end
       local cwd = conversation.cwd
       if not (cwd and rex.exec({ "/bin/test", "-d", cwd }).ok) then cwd = K.HOME end
-      return K.open_agent_tab(ctx, resume_args(conversation), cwd)
+      local tab = K.open_agent_tab(ctx, resume_args(conversation), cwd)
+      if conversation.named then  -- Rex would show the agent's own title instead of the name the tab was given
+        rex.session.set_window_label{ session_id = K.session_of(ctx), window_id = tab.window_id, label = conversation.title }
+      end
+      return tab
     end,
   }
 end

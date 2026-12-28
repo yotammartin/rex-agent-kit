@@ -134,6 +134,21 @@ class AgentHistory(unittest.TestCase):
         listed = history.listed(rows, {"claude:named": "my tab"}, 2)
         self.assertEqual([(r["id"], r["title"]) for r in listed], [("named", "my tab"), ("shipped", "shipped")])
 
+    def test_history_adds_other_claude_homes_and_marks_their_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder, "other/projects/project", f"{SID}.jsonl")
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text(json.dumps({"customTitle": "on the other key", "cwd": "/work"}) + "\n")
+            env = {**os.environ, "HOME": folder, "XDG_STATE_HOME": str(Path(folder, "state"))}
+            replay = Path(folder, "other/projects/-work-build-replay", f"{SID[::-1]}.jsonl")
+            replay.parent.mkdir(parents=True)
+            replay.write_text(json.dumps({"customTitle": "a test run", "cwd": "/work/build/replay"}) + "\n")
+            result = subprocess.run([REPO / "bin/rex-history", "5", "--claude-home", str(Path(folder, "other")),
+                                     "--skip-folder=/build/"],
+                                    env=env, capture_output=True, text=True, check=True)
+        rows = [(row["title"], row["claude_home"]) for row in json.loads(result.stdout)]
+        self.assertEqual(rows, [("on the other key", str(Path(folder, "other")))])
+
     def test_sub_agent_pull_requests_belong_to_the_conversation(self):
         def rows(number):
             call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "gh pr create --fill"}}

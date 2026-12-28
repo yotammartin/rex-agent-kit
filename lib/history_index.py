@@ -1,6 +1,7 @@
 """What Agent History keeps about past conversations: a cached summary of each transcript, the pull requests the
 conversation created, and the title its Rex tab was given, which Rex forgets when the tab closes."""
 import glob, json, os, re
+from concurrent.futures import ThreadPoolExecutor
 
 from rex_agents import (CHILD_TAB_PREFIX, DEFAULT_WINDOW_LABEL, LAUNCHES, STATE, Gone, agent_processes,
                         process_status, read_children, rex, state_lock, write_json)
@@ -183,8 +184,10 @@ class Index:
 
 def claude_session_prs(index, path):
     """A Claude conversation's pull requests, its sub-agents' included."""
-    found = []
-    for transcript in [path, *sorted(glob.glob(os.path.join(path[:-6], "subagents", "**", "*.jsonl"), recursive=True))]:
+    found, children = [], os.path.join(path[:-6], "subagents")
+    # Most conversations have no sub-agents, and a glob for each of thousands is most of the listing's time.
+    nested = sorted(glob.glob(os.path.join(children, "**", "*.jsonl"), recursive=True)) if os.path.isdir(children) else []
+    for transcript in [path, *nested]:
         summarize = claude_summary if transcript == path else lambda data: {"prs": claude_prs(data)}
         found += index.read(transcript, summarize)["prs"]
     return unique(found)
@@ -220,32 +223,42 @@ def window_blocks(window):
     return [block["block_id"] for layer in window.get("layers") or [] for block in layer.get("blocks") or []]
 
 
+def session_windows(session):
+    try:
+        return json.loads(rex("window", "ls", "-s", session, "--json")).get("windows") or []
+    except Gone:
+        return []
+
+
+def running_kinds(block):
+    """The agents running in the block now, so a later rename of a tab is not given to a conversation that left it."""
+    try:
+        return {kind for kind, _ in agent_processes(process_status(block))}
+    except Gone:
+        return set()
+
+
 def record_tab_titles(window_id=None):
     """Stores the title of each named tab (or of one) under the conversation running in it. A tab Rex names itself
     ("Window 1a2b3c4d") has no title to keep. A sub-agent shown beside its parent does not take the parent's title."""
     launches = recent_launches()
     children = {child.get("block") for entry in read_children().values() for child in entry.get("children", [])}
-    titles = {}
-    for session in json.loads(rex("session", "ls", "--json")).get("sessions") or []:
-        try:
-            windows = json.loads(rex("window", "ls", "-s", session["session_id"], "--json")).get("windows") or []
-        except Gone:
-            continue
-        for window in windows:
-            label = window.get("label") or ""
-            title = label.removeprefix(CHILD_TAB_PREFIX).strip()
-            if (window_id and window["window_id"] != window_id) or not title or DEFAULT_WINDOW_LABEL.match(title):
-                continue
-            for block in window_blocks(window):
-                launch = launches.get(block) or {}
-                if not launch.get("session") or (block in children) != label.startswith(CHILD_TAB_PREFIX):
+    sessions = json.loads(rex("session", "ls", "--json")).get("sessions") or []
+    with ThreadPoolExecutor() as pool:  # each question to Rex is its own process: ask them together
+        named = []
+        for windows in pool.map(session_windows, [session["session_id"] for session in sessions]):
+            for window in windows:
+                label = window.get("label") or ""
+                title = label.removeprefix(CHILD_TAB_PREFIX).strip()
+                if (window_id and window["window_id"] != window_id) or not title or DEFAULT_WINDOW_LABEL.match(title):
                     continue
-                try:
-                    running = {kind for kind, _ in agent_processes(process_status(block))}
-                except Gone:
-                    continue
-                if launch.get("kind") in running:
-                    titles[f"{launch['kind']}:{launch['session']}"] = title
+                for block in window_blocks(window):
+                    launch = launches.get(block) or {}
+                    if launch.get("session") and (block in children) == label.startswith(CHILD_TAB_PREFIX):
+                        named.append((block, launch, title))
+        running = pool.map(running_kinds, [block for block, _, _ in named])
+        titles = {f"{launch['kind']}:{launch['session']}": title
+                  for (_, launch, title), kinds in zip(named, running) if launch.get("kind") in kinds}
     if not titles:
         return
     with state_lock(TITLES):

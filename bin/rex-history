@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""usage: rex-history [limit]
+"""usage: rex-history [limit] [--claude-home DIR]... [--skip-folder TEXT]...
 
 Claude, Codex and Gemini conversations as JSON, newest first, for the Agent History picker: [{"kind", "id", "title",
 "cwd", "updated" (epoch ms), "prs": [{"repo", "number"}]}]. `title` is the name its Rex tab was given, when one was
@@ -7,9 +7,11 @@ Claude, Codex and Gemini conversations as JSON, newest first, for the Agent Hist
 `prs` are the pull requests the conversation created (Claude and Codex). Conversations with a named tab or a pull
 request are listed however old they are; the newest others fill the list up to the limit, without headless runs
 (`claude -p`). Reads the agents' own homes ($CLAUDE_CONFIG_DIR or ~/.claude, $CODEX_HOME or ~/.codex, ~/.gemini) and
-the kit's launch records (Gemini conversations are listed only when rex-agent recorded their folder).
+the kit's launch records (Gemini conversations are listed only when rex-agent recorded their folder). Each
+--claude-home adds another Claude config folder's conversations, their rows marked "claude_home": DIR. --skip-folder
+leaves out, unread, the Claude conversations of folders whose path contains TEXT (test runs made by the thousand).
 """
-import glob, json, os, re, sys
+import argparse, glob, json, os, re, sys, threading
 from datetime import datetime
 
 sys.dont_write_bytecode = True
@@ -25,9 +27,18 @@ def parse(line):
         return None
 
 
-def claude_sessions(index):
-    home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
-    for path in glob.glob(os.path.join(home, "projects/*/*.jsonl")):
+def project_folders(home, skip):
+    """Claude's per-folder transcript folders, named after the path with "-" for what is not a letter or digit."""
+    skip = [re.sub(r"[^A-Za-z0-9]", "-", text) for text in skip]
+    try:
+        with os.scandir(os.path.join(home, "projects")) as entries:
+            return [e.path for e in entries if e.is_dir() and not any(text in e.name for text in skip)]
+    except FileNotFoundError:
+        return []
+
+
+def claude_sessions(index, home, skip):
+    for path in (p for folder in project_folders(home, skip) for p in glob.glob(os.path.join(folder, "*.jsonl"))):
         try:
             prs = history_index.claude_session_prs(index, path)
             summary = index.read(path, history_index.claude_summary)
@@ -111,20 +122,41 @@ def listed(sessions, titles, limit):
     return sorted(kept + others[:limit - len(kept)], key=lambda s: s["updated"], reverse=True)
 
 
-def main():
-    if sys.argv[1:] in (["--help"], ["-h"]):
-        print(__doc__.strip())
-        return
-    if len(sys.argv) > 2 or (len(sys.argv) == 2 and not sys.argv[1].isdecimal()):
-        sys.exit(__doc__.strip())
-    limit = int(sys.argv[1]) if len(sys.argv) == 2 else 80
+def claude_homes(index, extra, skip):
+    """The conversations of the default Claude home, then of the others, each conversation once."""
+    seen = set()
+    for home in [None, *extra]:
+        folder = os.path.expanduser(home or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+        for row in claude_sessions(index, folder, skip):
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                yield {**row, "claude_home": home} if home else row
+
+
+def record_open_tabs():
     try:
         history_index.record_tab_titles()  # the tabs open now, for when no keeper records renames
     except (RuntimeError, OSError, ValueError) as error:
         print(f"rex-history: tab titles not recorded: {error}", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("limit", nargs="?", type=int, default=80)
+    parser.add_argument("--claude-home", action="append", default=[])
+    parser.add_argument("--skip-folder", action="append", default=[])
+    parser.add_argument("-h", "--help", action="store_true")
+    options = parser.parse_args()
+    if options.help:
+        print(__doc__.strip())
+        return
+    limit = options.limit
+    recording = threading.Thread(target=record_open_tabs)  # it waits on Rex while the transcripts are read
+    recording.start()
     index = history_index.Index()
-    sessions = [*claude_sessions(index), *codex_sessions(index), *gemini_sessions()]
+    sessions = [*claude_homes(index, options.claude_home, options.skip_folder), *codex_sessions(index), *gemini_sessions()]
     index.save()
+    recording.join()
     print(json.dumps(listed(sessions, history_index.tab_titles(), limit), ensure_ascii=False))
 
 
