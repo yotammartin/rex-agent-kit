@@ -15,7 +15,7 @@ Every binding the kit makes, from the table in `lua/rex-agent-kit/keys.lua`. Ove
 | `new_menu` | `cmd+n` | `kit_new_menu` | Pick: terminal, an agent (plus any `new_menu_entries`), session or workspace. |
 | `set_tab_group` | `cmd+g` | `kit_set_tab_group` | Put the focused tab in a group inside its session: a color dot and the group's name before its title. |
 | `open_clipboard_file` | `shift+cmd+o` | `kit_open_clipboard_file` | Open the file whose absolute path is on the clipboard in a viewer tab: Markdown in `rex-md`, anything else in `less`. Takes `file=/abs/path`. |
-| `agent_history` | `shift+cmd+h` | `kit_agent_history` | Pick a past Claude, Codex or Gemini conversation: focuses the pane already running it, else resumes it in a new tab. |
+| `agent_history` | `shift+cmd+h` | `kit_agent_history` | Pick a past Claude, Codex or Gemini conversation, by tab name, folder or the number of a pull request it created: focuses the pane already running it, else resumes it in a new tab. |
 | `my_subagents` | `shift+cmd+a` | `kit_my_subagents` | The focused agent's sub-agents with live status; picking one opens it as its own tab. Orphaned ones (parent closed, kept running) are listed below, each with Open or Stop. |
 | `show_subagents_panel` | `alt+cmd+a` | `kit_show_subagents_panel` | Reopen the sub-agents panel after it was closed. |
 | `close_or_hide_subagent` | `cmd+w` | `kit_close_or_hide_subagent` | On a sub-agent's tab, or its pane below the panel: hide it again (it keeps running) and return to the parent. Elsewhere, Rex's usual close. |

@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[1]
 BLOCK = "block:12345678-1234-1234-1234-123456abcdef"
 SID = "11111111-2222-3333-4444-555555555555"
 sys.path.insert(0, str(REPO / "lib"))
+import history_index
 import kit_env
 import rex_agents
 
@@ -108,6 +109,46 @@ class Isolation(unittest.TestCase):
         rows = {row["kind"]: row for row in json.loads(result.stdout)}
         self.assertEqual((rows["claude"]["id"], rows["claude"]["title"], rows["claude"]["cwd"]), (SID, "fix the build", "/work"))
         self.assertEqual((rows["codex"]["id"], rows["codex"]["title"]), ("c0de", "port it"))
+
+
+class AgentHistory(unittest.TestCase):
+    def test_only_creating_commands_count(self):
+        for command in ("gh pr create --fill", "cd repo && git push && gh pr create -B main",
+                        'GH_TOKEN="$(gh auth token -u a)" gh pr create', "url=$(gh pr create --fill)",
+                        "gh api repos/o/r/pulls -f title=x -f head=b"):
+            self.assertTrue(history_index.creates_pr(command), command)
+        for command in ("gh pr view 12", 'grep "gh pr create" notes.md', "gh api repos/o/r/pulls?state=open",
+                        "gh api repos/o/r/pulls/12", "gh api repos/o/r/pulls"):
+            self.assertFalse(history_index.creates_pr(command), command)
+
+    def test_output_of_a_failed_create_names_no_pull_request(self):
+        exists = 'a pull request for branch "b" into branch "main" already exists:\nhttps://github.com/o/r/pull/3\n'
+        self.assertEqual(history_index.created_in(exists), [])
+        self.assertEqual(history_index.created_in("remote: done\nhttps://github.com/o/r/pull/4\n"), [("o/r", 4)])
+
+    def test_listing_keeps_named_and_pull_request_conversations_past_the_limit(self):
+        history = load("rex-history")
+        row = lambda id, updated, **extra: {"kind": "claude", "id": id, "title": id, "updated": updated, **extra}
+        rows = [row("new", 3), row("headless", 4, headless=True), row("named", 2),
+                row("shipped", 1, prs=[{"repo": "o/r", "number": 9}])]
+        listed = history.listed(rows, {"claude:named": "my tab"}, 2)
+        self.assertEqual([(r["id"], r["title"]) for r in listed], [("named", "my tab"), ("shipped", "shipped")])
+
+    def test_sub_agent_pull_requests_belong_to_the_conversation(self):
+        def rows(number):
+            call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "gh pr create --fill"}}
+            answer = {"type": "tool_result", "tool_use_id": "t1", "content": f"https://github.com/o/r/pull/{number}\n"}
+            return "".join(json.dumps({"message": {"content": [block]}}, separators=(",", ":")) + "\n"
+                           for block in (call, answer))
+
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder, f"{SID}.jsonl")
+            transcript.write_text(rows(1))
+            child = Path(folder, SID, "subagents", "agent-a.jsonl")
+            child.parent.mkdir(parents=True)
+            child.write_text(rows(2))
+            found = history_index.claude_session_prs(history_index.Index(), str(transcript))
+        self.assertEqual([pr["number"] for pr in found], [1, 2])
 
 
 class RexBehavior(unittest.TestCase):

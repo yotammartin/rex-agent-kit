@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """usage: rex-history [limit]
 
-Recent Claude, Codex and Gemini conversations as JSON, newest first, for the Agent History picker: [{"kind", "id",
-"title", "cwd", "updated" (epoch ms)}]. Reads the agents' own homes ($CLAUDE_CONFIG_DIR or ~/.claude, $CODEX_HOME or
-~/.codex, ~/.gemini) and the kit's launch records (Gemini conversations are listed only when rex-agent recorded
-their folder).
+Claude, Codex and Gemini conversations as JSON, newest first, for the Agent History picker: [{"kind", "id", "title",
+"cwd", "updated" (epoch ms), "prs": [{"repo", "number"}]}]. `title` is the name its Rex tab was given, when one was
+(the row then has "named": true).
+`prs` are the pull requests the conversation created (Claude and Codex). Conversations with a named tab or a pull
+request are listed however old they are; the newest others fill the list up to the limit, without headless runs
+(`claude -p`). Reads the agents' own homes ($CLAUDE_CONFIG_DIR or ~/.claude, $CODEX_HOME or ~/.codex, ~/.gemini) and
+the kit's launch records (Gemini conversations are listed only when rex-agent recorded their folder).
 """
 import glob, json, os, re, sys
 from datetime import datetime
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import history_index
 from rex_agents import LAUNCHES
 
 
@@ -21,69 +25,47 @@ def parse(line):
         return None
 
 
-def tail_lines(path, size=262144):
-    with open(path, "rb") as f:
-        f.seek(0, 2)
-        f.seek(max(0, f.tell() - size))
-        return f.read().decode("utf-8", "replace").splitlines()
-
-
-def head_lines(path, size=65536):
-    with open(path, "rb") as f:
-        return f.read(size).decode("utf-8", "replace").splitlines()
-
-
-def claude_sessions(limit):
+def claude_sessions(index):
     home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
-    files = glob.glob(os.path.join(home, "projects/*/*.jsonl"))
-    files.sort(key=os.path.getmtime, reverse=True)
-    for path in files[:limit]:
-        title = custom = cwd = first_prompt = None
-        for line in tail_lines(path):
-            if '"custom-title"' in line or '"ai-title"' in line or '"cwd"' in line:
-                row = parse(line)
-                if not row:
-                    continue
-                custom = row.get("customTitle") or custom
-                title = row.get("aiTitle") or title
-                cwd = row.get("cwd") or cwd
-        if not (custom or title):
-            for line in head_lines(path):
-                row = parse(line)
-                if row and row.get("type") == "user" and isinstance(row.get("message", {}).get("content"), str):
-                    first_prompt = row["message"]["content"]
-                    cwd = cwd or row.get("cwd")
-                    break
-        name = custom or title or first_prompt
-        if not name or name.startswith("<"):
+    for path in glob.glob(os.path.join(home, "projects/*/*.jsonl")):
+        try:
+            prs = history_index.claude_session_prs(index, path)
+            summary = index.read(path, history_index.claude_summary)
+            updated = int(os.path.getmtime(path) * 1000)
+        except FileNotFoundError:
             continue
-        yield {"kind": "claude", "id": os.path.basename(path)[:-6], "title": name.strip()[:120],
-               "cwd": cwd, "updated": int(os.path.getmtime(path) * 1000)}
+        yield {"kind": "claude", "id": os.path.basename(path)[:-6], "title": summary["title"],
+               "cwd": summary["cwd"], "updated": updated, "prs": prs, "headless": summary["headless"]}
 
 
-def codex_sessions(limit):
+def codex_summary(data):
+    first = parse(data.split(b"\n", 1)[0]) or {}
+    return {"cwd": (first.get("payload") or {}).get("cwd"), "prs": history_index.codex_prs(data)}
+
+
+def codex_sessions(index):
     home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
-    index = os.path.join(home, "session_index.jsonl")
-    if not os.path.exists(index):
+    listing = os.path.join(home, "session_index.jsonl")
+    if not os.path.exists(listing):
         return
     latest = {}
-    with open(index, encoding="utf-8") as f:
+    with open(listing, encoding="utf-8") as f:
         for line in f:
             row = parse(line)
             if row and row.get("id") and row.get("thread_name"):
                 latest[row["id"]] = row
-    for row in sorted(latest.values(), key=lambda r: r.get("updated_at", ""), reverse=True)[:limit]:
-        cwd = None
-        found = glob.glob(os.path.join(home, f"sessions/*/*/*/rollout-*-{row['id']}.jsonl"))
-        if found:
-            with open(found[0], encoding="utf-8", errors="replace") as f:
-                cwd = ((parse(f.readline()) or {}).get("payload") or {}).get("cwd")
+    rollouts = {path[-42:-6]: path for path in glob.glob(os.path.join(home, "sessions/*/*/*/rollout-*.jsonl"))}
+    for row in latest.values():
+        path = rollouts.get(row["id"]) or next(
+            (p for p in rollouts.values() if p.endswith(f"-{row['id']}.jsonl")), None)
+        summary = index.read(path, codex_summary) if path else {"cwd": None, "prs": []}
         stamp = re.sub(r"(\.\d{6})\d*Z$", r"\1+00:00", row.get("updated_at", "")).replace("Z", "+00:00")
         try:
             millis = int(datetime.fromisoformat(stamp).timestamp() * 1000)
         except ValueError:
             millis = 0
-        yield {"kind": "codex", "id": row["id"], "title": row["thread_name"].strip()[:120], "cwd": cwd, "updated": millis}
+        yield {"kind": "codex", "id": row["id"], "title": row["thread_name"].strip()[:120], "cwd": summary["cwd"],
+               "updated": millis, "prs": history_index.unique(summary["prs"])}
 
 
 def gemini_sessions():
@@ -112,6 +94,23 @@ def gemini_sessions():
                "updated": int(max(os.path.getmtime(f) for f in files) * 1000)}
 
 
+def listed(sessions, titles, limit):
+    """The `limit` rows to offer, newest first: every one with a named tab or a pull request, then the newest others."""
+    kept, others = [], []
+    for session in sorted(sessions, key=lambda s: s["updated"], reverse=True):
+        headless = session.pop("headless", False)
+        named = titles.get(f"{session['kind']}:{session['id']}")
+        session.setdefault("prs", [])
+        if named:
+            session["title"], session["named"] = named, True
+        if named or session["prs"]:
+            kept.append(session)
+        elif not headless and session["title"] and not session["title"].startswith("<"):
+            others.append(session)
+    kept = kept[:limit]
+    return sorted(kept + others[:limit - len(kept)], key=lambda s: s["updated"], reverse=True)
+
+
 def main():
     if sys.argv[1:] in (["--help"], ["-h"]):
         print(__doc__.strip())
@@ -119,9 +118,14 @@ def main():
     if len(sys.argv) > 2 or (len(sys.argv) == 2 and not sys.argv[1].isdecimal()):
         sys.exit(__doc__.strip())
     limit = int(sys.argv[1]) if len(sys.argv) == 2 else 80
-    sessions = [*claude_sessions(limit), *codex_sessions(limit), *gemini_sessions()]
-    sessions.sort(key=lambda s: s["updated"], reverse=True)
-    print(json.dumps(sessions[:limit], ensure_ascii=False))
+    try:
+        history_index.record_tab_titles()  # the tabs open now, for when no keeper records renames
+    except (RuntimeError, OSError, ValueError) as error:
+        print(f"rex-history: tab titles not recorded: {error}", file=sys.stderr)
+    index = history_index.Index()
+    sessions = [*claude_sessions(index), *codex_sessions(index), *gemini_sessions()]
+    index.save()
+    print(json.dumps(listed(sessions, history_index.tab_titles(), limit), ensure_ascii=False))
 
 
 if __name__ == "__main__":

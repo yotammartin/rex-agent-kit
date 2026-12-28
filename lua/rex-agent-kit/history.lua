@@ -8,6 +8,17 @@ local function age(millis)
   return math.floor(seconds / 86400) .. "d"
 end
 
+-- "PR api#12, web#7 · claude · ~/work": the pull requests the conversation created come first, so they show and filter.
+local function subtitle(conversation, path)
+  local where = conversation.kind .. " · " .. (path or "?")
+  local prs = {}
+  for _, pr in ipairs(conversation.prs or {}) do
+    table.insert(prs, (pr.repo:match("[^/]+$")) .. "#" .. math.floor(pr.number))
+  end
+  if #prs == 0 then return where end
+  return "PR " .. table.concat(prs, ", ") .. " · " .. where
+end
+
 local function resume_args(conversation)
   if conversation.kind == "codex" then return { "codex", "resume", conversation.id } end
   return { conversation.kind, "--resume", conversation.id }
@@ -57,10 +68,11 @@ function M.install(K)
     name = "agent_history",
     title = "Agent History…",
     category = "Agents",
-    description = "Past Claude, Codex and Gemini conversations. Picking one focuses its tab, or resumes it in a new tab.",
+    description = "Past Claude, Codex and Gemini conversations, found by tab name, folder or a pull request they created. "
+      .. "Picking one focuses its tab, or resumes it in a new tab.",
     args = { pick = "string?" },
     run = function(ctx, args)
-      local listing = K.run("rex-history", { "200" }, { timeout = 20 })
+      local listing = K.run("rex-history", { "2000" }, { timeout = 25 })
       if not (listing and listing.ok) then error("rex-history failed: " .. ((listing and listing.stderr) or ""), 0) end
       local conversations = rex.json.decode(listing.stdout) or {}
       local by_id, items = {}, {}
@@ -71,9 +83,9 @@ function M.install(K)
           table.insert(items, {
             id = id,
             title = conversation.title,
-            subtitle = conversation.kind .. " · " .. (K.short_path(conversation.cwd) or "?"),
+            subtitle = subtitle(conversation, K.short_path(conversation.cwd)),
             detail = age(conversation.updated),
-            icon = "clock",
+            icon = #(conversation.prs or {}) > 0 and "branch" or "clock",
           })
         end
       end

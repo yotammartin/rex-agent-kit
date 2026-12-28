@@ -33,7 +33,7 @@ import argparse, hashlib, json, os, select, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
-import kit_env, kit_settings
+import history_index, kit_env, kit_settings
 from rex_agents import (STATE, Gone, live_blocks, process_status, read_children, rex, rex_command, state_lock,
                         write_json)
 
@@ -342,6 +342,14 @@ def rescue_sessions(destroyed, closed_windows, snapshot, closed_blocks):
                 print(f"rex-workspaces: rescuing {session} timed out", file=sys.stderr)
 
 
+def keep_tab_titles(window_id=None):
+    """Agent History keeps the name a tab was given; Rex forgets it when the tab closes."""
+    try:
+        history_index.record_tab_titles(window_id)
+    except (RuntimeError, OSError, ValueError) as error:
+        print(f"rex-workspaces: tab titles not recorded: {error}", file=sys.stderr)
+
+
 def watch_events(stream):
     pending = b""
     due = time.monotonic()
@@ -366,6 +374,8 @@ def watch_events(stream):
                 inner = (event.get("payload") or {}).get("event") or {}
                 if event.get("type") in SERVER_EVENTS or inner.get("type") in WATCHED:
                     due = min(due, time.monotonic() + 0.5)
+                if inner.get("type") == "window_label_changed":
+                    keep_tab_titles((inner.get("payload") or {}).get("window_id"))
                 if inner.get("type") == "session_view_changed":  # a pane closed, moved or opened
                     session = (event.get("payload") or {}).get("session_id")
                     if session and any(e.get("slot") and e.get("session") == session
@@ -394,6 +404,7 @@ def watch_events(stream):
             closed_windows, closed_blocks, destroyed, guard_due, view_changed = set(), {}, set(), None, set()
         if time.monotonic() >= due and not guard_due:  # a closed session is rescued before it is recreated
             ensure()
+            keep_tab_titles()  # a tab named before its conversation started sends no later rename
             snapshot, all_closed = child_snapshot(), set()
             due = time.monotonic() + 30  # recover from missed startup events even if the stream stays open
 
