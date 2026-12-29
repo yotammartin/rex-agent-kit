@@ -232,6 +232,23 @@ class RexBehavior(unittest.TestCase):
             find.main()
             self.assertEqual(json.loads(output.call_args.args[0])["block_id"], BLOCK)
 
+    def test_history_lookup_ignores_an_open_copilot_pane(self):
+        find = load("rex-find-conversation")
+        replies = (json.dumps({"sessions": [{"session_id": "session:1"}]}),
+                   json.dumps({"blocks": [{"block_id": b, "window_id": "window:1", "placement": "placed",
+                                           "creator_name": "com.superlogical.terminal"} for b in ("copilot", BLOCK)]}))
+        processes = {"copilot": {"foreground": {"pid": 11, "argv0": "copilot"}},
+                     BLOCK: {"foreground": {"pid": 12, "argv0": "claude"}}}
+        listed = subprocess.CompletedProcess([], 0, f"11 copilot --model x\n12 claude --resume {SID}\n", "")
+        with patch.object(sys, "argv", ["rex-find-conversation", SID]), \
+             patch.object(find, "recent_launches", return_value={}), \
+             patch.object(find, "rex", side_effect=replies), \
+             patch.object(find, "process_status", side_effect=processes.get), \
+             patch.object(find.subprocess, "run", return_value=listed), \
+             patch("builtins.print") as output:
+            find.main()
+            self.assertEqual(json.loads(output.call_args.args[0])["block_id"], BLOCK)
+
     def test_send_refuses_scrollback_prompt_and_passes_literal_leading_dash(self):
         send = load("rex-send")
         parser = type("PromptParser", (), {"SGR": send.re.compile(r"\x1b\[[0-9;]+m"),

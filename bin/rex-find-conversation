@@ -11,6 +11,9 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 from rex_agents import BLOCK_ID, LAUNCHES, Gone, agent_processes, process_status, rex
 
+# the flags that name a conversation, for the agents Agent History lists (Copilot is not one)
+RESUME = {"claude": r"--(?:session-id|resume)|-r", "codex": r"resume", "gemini": r"--(?:conversation|resume)|-r"}
+
 
 def recent_launches():
     recent = {}
@@ -62,18 +65,19 @@ def main():
                     return
                 continue
             for kind, proc in agents:
+                if kind not in RESUME:
+                    continue
                 by_pid[str(proc["pid"])] = (kind, location)
     if not by_pid:
         return
     ps = subprocess.run(["ps", "-ww", "-o", "pid=,args=", "-p", ",".join(by_pid)], capture_output=True, text=True).stdout
-    resume = {"claude": r"--(?:session-id|resume)|-r", "codex": r"resume", "gemini": r"--(?:conversation|resume)|-r"}
     for line in ps.splitlines():
         fields = line.split(maxsplit=1)
         if len(fields) != 2 or fields[0] not in by_pid:
             continue
         pid, command = fields
         kind, location = by_pid[pid]
-        if re.search(rf"\s(?:{resume[kind]})(?:=|\s+){re.escape(conversation)}(?:\s|$)", command):
+        if re.search(rf"\s(?:{RESUME[kind]})(?:=|\s+){re.escape(conversation)}(?:\s|$)", command):
             print(json.dumps(location))
             return
 
