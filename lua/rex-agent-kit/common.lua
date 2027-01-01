@@ -57,8 +57,9 @@ function M.install(K)
     }
     if err ~= nil then error(err, 0) end
     if ctx.client_id then
-      -- Give the client a chance to process window_created before selecting the new tab.
-      local published = K.rex_cli({ "window", "inspect", window.window_id, "--json" }, { timeout = 10 })
+      -- Give the client a chance to process window_created before selecting the new tab. Without -s, Rex looks for the
+      -- tab in its default session only.
+      local published = K.rex_cli({ "window", "inspect", "-s", K.session_of(ctx), window.window_id, "--json" }, { timeout = 10 })
       if not (published and published.ok) then
         error("could not inspect the new tab: " .. ((published and published.stderr) or "no result"), 0)
       end

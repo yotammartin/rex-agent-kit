@@ -25,8 +25,8 @@ function M.install(K)
   end
 
   -- The tab's title without a group: its own label, else (auto) the program's title that Rex shows.
-  local function tab_base_title(window_id, block_id)
-    local inspected = K.rex_cli({ "window", "inspect", window_id, "--json" }, { timeout = 10 })
+  local function tab_base_title(session_id, window_id, block_id)
+    local inspected = K.rex_cli({ "window", "inspect", "-s", session_id, window_id, "--json" }, { timeout = 10 })
     if not (inspected and inspected.ok) then error("could not inspect the tab: " .. ((inspected and inspected.stderr) or ""), 0) end
     local label = (rex.json.decode(inspected.stdout) or {}).label or ""
     if label ~= "" and not label:match("^Window %x+$") then return label, false end
@@ -79,7 +79,7 @@ function M.install(K)
     if color == nil then return end
 
     local base, auto = record.base, record.auto
-    if base == nil then base, auto = tab_base_title(window, ctx.block_id) end
+    if base == nil then base, auto = tab_base_title(session, window, ctx.block_id) end
     local label = tab_groups({ "assign", session, window, name, color, base, auto and "1" or "0" })
     rex.session.set_window_label{ session_id = session, window_id = window, label = label }
     return { window_id = window, group = name, label = label }
